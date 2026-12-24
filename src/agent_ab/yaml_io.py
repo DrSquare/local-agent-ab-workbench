@@ -43,10 +43,22 @@ def load_yaml_mapping(path: str | Path) -> dict[str, Any]:
     input_path = Path(path)
     if not input_path.exists():
         raise YamlConfigError(f"config file does not exist: {input_path}")
+    if not input_path.is_file():
+        raise YamlConfigError(f"config path is not a file: {input_path}")
     try:
-        payload = yaml.load(input_path.read_text(encoding="utf-8"), Loader=UniqueKeySafeLoader)
+        text = input_path.read_text(encoding="utf-8")
+    except UnicodeDecodeError as exc:
+        raise YamlConfigError(
+            f"config file is not UTF-8 (re-save it as UTF-8): {input_path}"
+        ) from exc
+    except OSError as exc:
+        raise YamlConfigError(f"cannot read config file {input_path}: {exc}") from exc
+    try:
+        payload = yaml.load(text, Loader=UniqueKeySafeLoader)
     except yaml.YAMLError as exc:
         raise YamlConfigError(f"invalid YAML in {input_path}: {exc}") from exc
+    except TypeError as exc:
+        raise YamlConfigError(f"unsupported YAML key in {input_path}: {exc}") from exc
     if payload is None:
         raise YamlConfigError(f"config file is empty: {input_path}")
     if not isinstance(payload, dict):

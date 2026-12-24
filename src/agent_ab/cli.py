@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+import errno
+import os
+import sys
 from pathlib import Path
 from typing import Annotated
 
 import typer
-from rich.console import Console
-from rich.table import Table
+from rich.text import Text
 
 from agent_ab.config import (
     ConfigLoadError,
@@ -16,9 +18,9 @@ from agent_ab.config import (
     validate_experiment_bundle,
 )
 from agent_ab.schemas.metrics import AGENTEVAL_METRIC_REGISTRY, MetricCategory, metric_names
+from agent_ab.ui import console, data_table, failure, message_block, success
 
-app = typer.Typer(help="Local offline A/B workbench CLI.")
-console = Console()
+app = typer.Typer(help="Local offline A/B workbench CLI.", rich_markup_mode="rich")
 
 
 @app.command("validate-experiment")
@@ -26,11 +28,15 @@ def validate_experiment_command(
     path: Annotated[Path, typer.Argument(help="Path to experiment YAML.")],
     include_prompts: Annotated[
         bool,
-        typer.Option("--include-prompts/--no-include-prompts", help="Validate referenced PromptObjects too."),
+        typer.Option(
+            "--include-prompts/--no-include-prompts", help="Validate referenced PromptObjects too."
+        ),
     ] = True,
     include_taskpack: Annotated[
         bool,
-        typer.Option("--include-taskpack/--no-include-taskpack", help="Validate the referenced TaskPack too."),
+        typer.Option(
+            "--include-taskpack/--no-include-taskpack", help="Validate the referenced TaskPack too."
+        ),
     ] = True,
 ) -> None:
     """Validate an experiment YAML file."""
@@ -42,15 +48,19 @@ def validate_experiment_command(
             include_taskpack=include_taskpack,
         )
     except ConfigLoadError as exc:
-        console.print(f"[red]Validation failed:[/red] {exc}")
+        failure("Validation", str(exc))
         raise typer.Exit(code=1) from exc
 
-    console.print(f"[green]OK[/green] experiment={experiment.name}")
-    console.print(f"variants: {', '.join(experiment.agents)}")
+    rows = [("Variants", ", ".join(experiment.agents))]
     if prompts:
-        console.print(f"prompt objects: {', '.join(f'{k}:{v.id}@v{v.version}' for k, v in prompts.items())}")
+        rows.append(
+            ("Prompt objects", ", ".join(f"{k}: {v.id}@v{v.version}" for k, v in prompts.items()))
+        )
     if taskpack:
-        console.print(f"taskpack: {taskpack.id}@v{taskpack.version} ({len(taskpack.tasks)} tasks)")
+        rows.append(
+            ("TaskPack", f"{taskpack.id}@v{taskpack.version} ({len(taskpack.tasks)} tasks)")
+        )
+    success("experiment", experiment.name, rows)
 
 
 @app.command("validate-prompt")
@@ -62,13 +72,18 @@ def validate_prompt_command(
     try:
         prompt = load_prompt_object(path)
     except ConfigLoadError as exc:
-        console.print(f"[red]Validation failed:[/red] {exc}")
+        failure("Validation", str(exc))
         raise typer.Exit(code=1) from exc
 
-    console.print(f"[green]OK[/green] prompt={prompt.id}@v{prompt.version}")
-    console.print(f"model: {prompt.model.provider}/{prompt.model.name}")
-    console.print(f"variables: {', '.join(prompt.variables) or '(none)'}")
-    console.print(f"enabled tools: {', '.join(prompt.enabled_tool_names()) or '(none)'}")
+    success(
+        "prompt",
+        f"{prompt.id}@v{prompt.version}",
+        [
+            ("Model", f"{prompt.model.provider}/{prompt.model.name}"),
+            ("Variables", ", ".join(prompt.variables) or "(none)"),
+            ("Enabled tools", ", ".join(prompt.enabled_tool_names()) or "(none)"),
+        ],
+    )
 
 
 @app.command("validate-taskpack")
@@ -80,34 +95,39 @@ def validate_taskpack_command(
     try:
         taskpack = load_taskpack(path)
     except ConfigLoadError as exc:
-        console.print(f"[red]Validation failed:[/red] {exc}")
+        failure("Validation", str(exc))
         raise typer.Exit(code=1) from exc
 
-    console.print(f"[green]OK[/green] taskpack={taskpack.id}@v{taskpack.version}")
-    console.print(f"tasks: {len(taskpack.tasks)}")
-    console.print(f"task ids: {', '.join(task.id for task in taskpack.tasks)}")
+    success(
+        "taskpack",
+        f"{taskpack.id}@v{taskpack.version}",
+        [
+            ("Tasks", str(len(taskpack.tasks))),
+            ("Task IDs", ", ".join(task.id for task in taskpack.tasks)),
+        ],
+    )
 
 
 @app.command("metrics")
 def metrics_command(
-    category: Annotated[MetricCategory | None, typer.Option(help="Optional metric category filter.")] = None,
+    category: Annotated[
+        MetricCategory | None, typer.Option(help="Optional metric category filter.")
+    ] = None,
 ) -> None:
     """List built-in AgentEval-inspired metrics."""
 
-    table = Table(title="Built-in metric registry")
-    table.add_column("Name", style="cyan", overflow="fold")
-    table.add_column("Category", overflow="fold")
-    table.add_column("Direction", overflow="fold")
-    table.add_column("Default", overflow="fold")
-    table.add_column("Source", overflow="fold")
-    table.add_column("Description", overflow="fold")
+    table = data_table(
+        "Built-in metric registry",
+        ["Name", "Category", "Direction", "Default", "Source", "Description"],
+        wide="Description",
+    )
 
     for name in metric_names():
         metric = AGENTEVAL_METRIC_REGISTRY[name]
         if category and metric.category != category:
             continue
         table.add_row(
-            metric.name,
+            Text(metric.name, style="accent"),
             str(metric.category),
             str(metric.direction),
             "yes" if metric.enabled_by_default else "no",
@@ -130,13 +150,13 @@ def render_prompt_command(
     try:
         prompt = load_prompt_object(path)
     except ConfigLoadError as exc:
-        console.print(f"[red]Validation failed:[/red] {exc}")
+        failure("Validation", str(exc))
         raise typer.Exit(code=1) from exc
 
     variables: dict[str, str] = {}
     for item in var or []:
         if "=" not in item:
-            console.print(f"[red]Invalid --var value:[/red] {item}. Expected key=value.")
+            failure("Invalid --var", f"{item!r}: expected key=value.")
             raise typer.Exit(code=1)
         key, value = item.split("=", 1)
         variables[key] = value
@@ -144,13 +164,40 @@ def render_prompt_command(
     try:
         messages = prompt.render_messages(variables)
     except ValueError as exc:
-        console.print(f"[red]Render failed:[/red] {exc}")
+        failure("Render", str(exc))
         raise typer.Exit(code=1) from exc
 
     for message in messages:
-        console.rule(f"{message.role}")
-        console.print(message.content)
+        message_block(message.role, message.content)
+
+
+def _is_closed_pipe(exc: OSError) -> bool:
+    # Windows reports a closed pipe as OSError EINVAL instead of BrokenPipeError.
+    return isinstance(exc, BrokenPipeError) or exc.errno in {errno.EPIPE, errno.EINVAL}
+
+
+def _discard_stdout() -> None:
+    # Point stdout at devnull so the interpreter's final flush does not fail again.
+    devnull = os.open(os.devnull, os.O_WRONLY)
+    os.dup2(devnull, sys.stdout.fileno())
+
+
+def main() -> None:
+    """Console-script entry point; exits quietly when the reader closes the pipe early."""
+
+    try:
+        app()
+    except OSError as exc:
+        if not _is_closed_pipe(exc):
+            raise
+        _discard_stdout()
+        raise SystemExit(0) from None
+    finally:
+        try:
+            sys.stdout.flush()
+        except OSError:
+            _discard_stdout()
 
 
 if __name__ == "__main__":
-    app()
+    main()

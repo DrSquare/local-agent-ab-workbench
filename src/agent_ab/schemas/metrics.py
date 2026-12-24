@@ -8,6 +8,7 @@ red-team/security checks, and DAG step-level root-cause analysis.
 
 from __future__ import annotations
 
+import math
 import re
 from enum import Enum
 from typing import Any
@@ -492,4 +493,19 @@ class MetricSelection(StrictBaseModel):
         missing = sorted(set(self.required_gates) - selected)
         if missing:
             raise ValueError(f"required_gates reference metrics that are not selected: {missing}")
+        for name, threshold in self.required_gates.items():
+            if not math.isfinite(threshold):
+                raise ValueError(f"required_gates[{name}] must be a finite number")
+            spec = AGENTEVAL_METRIC_REGISTRY.get(name)
+            if spec is None:
+                continue
+            if spec.direction == MetricDirection.OBSERVE:
+                raise ValueError(f"required_gates[{name}]: observe-only metrics cannot be gated")
+            if spec.unit == "ratio" and not 0.0 <= threshold <= 1.0:
+                raise ValueError(
+                    f"required_gates[{name}] is a ratio and must be within [0, 1], got {threshold}"
+                )
+        duplicates = sorted({str(g) for g in self.report_groups if self.report_groups.count(g) > 1})
+        if duplicates:
+            raise ValueError(f"duplicate report_groups: {duplicates}")
         return self

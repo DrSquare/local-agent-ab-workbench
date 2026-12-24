@@ -61,13 +61,15 @@ class PromptObject(IdentifierMixin):
 
         inferred = sorted(self.infer_variables())
         if not self.variables:
-            self.variables = inferred
+            # Assigning [] re-runs this validator (validate_assignment), so only assign when
+            # there is something to infer.
+            if inferred:
+                self.variables = inferred
         else:
             missing_from_declared = sorted(set(inferred) - set(self.variables))
             if missing_from_declared:
                 raise ValueError(
-                    "messages reference variables that are not declared: "
-                    f"{missing_from_declared}"
+                    f"messages reference variables that are not declared: {missing_from_declared}"
                 )
         tool_names = [tool.name for tool in self.tools]
         duplicate_names = sorted({name for name in tool_names if tool_names.count(name) > 1})
@@ -110,7 +112,7 @@ class PromptObject(IdentifierMixin):
         output_path.parent.mkdir(parents=True, exist_ok=True)
         output_path.write_text(
             yaml.safe_dump(
-                self.model_dump(mode="json", by_alias=True, exclude_none=True),
+                self.model_dump(mode="json", by_alias=True),
                 sort_keys=False,
                 allow_unicode=True,
             ),
