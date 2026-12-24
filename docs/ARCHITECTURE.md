@@ -1,8 +1,7 @@
 # Architecture
 
-Four flowcharts, from the whole system down to a single run. Solid boxes exist in the code
-today (Modules 1–2 plus the pi smoke harness); dashed boxes are planned modules from
-[PLAN.md](PLAN.md).
+Six flowcharts, from the whole system down to a single run. Solid boxes exist in the code
+today (Modules 1–9); dashed boxes are planned modules from [PLAN.md](PLAN.md).
 
 ## 1. System overview
 
@@ -18,40 +17,46 @@ flowchart LR
         TP["taskpacks/*/tasks.yaml<br/>+ workspace fixtures"]:::data
     end
 
-    subgraph Contracts["Modules 1–2: contracts (src/agent_ab)"]
-        YAML[yaml_io<br/>unique-key safe loader]:::built
-        SCH[schemas<br/>Experiment · PromptObject<br/>TaskPack · Metrics]:::built
-        CFG[config<br/>validate_experiment_bundle]:::built
-        CLI[cli + ui<br/>agent-ab validate-* · metrics<br/>render-prompt]:::built
+    subgraph Contracts["Modules 1–2: contracts"]
+        SCH[schemas + yaml_io + config<br/>validate_experiment_bundle]:::built
     end
 
-    subgraph Execution["Execution (planned)"]
-        RUN[Module 4<br/>runner core + mock adapter]:::planned
-        ADP[Module 10<br/>CLI / OpenClaw adapters]:::planned
-        SBX[Module 11<br/>guardrails + sandbox]:::planned
-        VEX[Module 4<br/>validator executor]:::planned
+    subgraph Execution["Module 4: runner"]
+        RUN[ExperimentRunner<br/>plan · execute · summarize]:::built
+        MOCK[mock adapter]:::built
+        CLIA[generic_cli adapter<br/>+ pi event ingest]:::built
+        VEX[validator executor]:::built
+        MET[metrics + gates]:::built
+        OC[Module 10<br/>OpenClaw adapter]:::planned
+        SBX[Module 11<br/>guardrail enforcement]:::planned
     end
 
-    subgraph Observe["Observation (planned)"]
-        TEL[Module 3<br/>trace schema + JSONL/SQLite store]:::planned
-        API[Module 5<br/>localhost API]:::planned
-        UI[Modules 7–9<br/>runs · traces · playground UI]:::planned
+    subgraph Telemetry["Module 3: telemetry"]
+        REC[TraceRecorder<br/>spans · redaction · previews]:::built
+        STORE[(TraceStore<br/>JSONL + SQLite index)]:::built
     end
 
-    SMOKE["scripts/pi_smoke_run.py<br/>throwaway harness"]:::built
+    subgraph Serve["Modules 5–9: local server + GUI"]
+        API[FastAPI on 127.0.0.1<br/>runs · traces · playground]:::built
+        GUI[web GUI<br/>experiments · runs · trace · compare · playground]:::built
+    end
+
+    CLI[agent-ab CLI<br/>validate-* · run · runs · show-run · serve]:::built
     PI([pi coding agent<br/>+ local Ollama]):::data
 
-    EXP & PRM & TP --> YAML --> SCH --> CFG
-    CFG --> CLI
-    CFG --> RUN
-    CFG --> SMOKE
-    SMOKE --> PI
-    RUN --> ADP --> SBX
-    RUN --> VEX
-    ADP --> TEL
-    VEX --> TEL
-    TEL --> API --> UI
-    UI -. new candidate variant .-> PRM
+    EXP & PRM & TP --> SCH --> RUN
+    CLI --> SCH
+    CLI --> RUN
+    RUN --> MOCK & CLIA
+    CLIA --> PI
+    RUN -.-> OC
+    RUN -.-> SBX
+    RUN --> VEX --> MET
+    MOCK & CLIA & VEX --> REC --> STORE
+    MET --> STORE
+    STORE --> API --> GUI
+    GUI -- start run / replay --> API --> RUN
+    GUI -. save candidate .-> PRM & EXP
 ```
 
 ## 2. Config model
@@ -114,11 +119,10 @@ flowchart TD
     TTY -- no --> R2[plain label: value lines]:::step
 ```
 
-## 4. One smoke run with the pi coding agent
+## 4. One task run (`ExperimentRunner.execute`)
 
-What `scripts/pi_smoke_run.py experiments/pi_smoke.yaml` does for each
-variant × task × repetition. Module 4's runner should do the same, then add tracing (Module 3) and
-enforce the sandbox (Module 11).
+What the runner does for each variant × task × repetition. Experiment runs, CLI runs, and
+Playground replays all go through this path; Playground edits arrive as `RunOverrides`.
 
 ```mermaid
 flowchart TD
@@ -126,17 +130,67 @@ flowchart TD
     classDef ext fill:#15181d,stroke:#8cc8ff,color:#f5f7fa
     classDef out fill:#15181d,stroke:#4fae7a,color:#f5f7fa
 
-    A([validated bundle]) --> B[copy task fixture<br/>into fresh temp workspace]:::step
-    B --> C[render PromptObject<br/>task_query · workspace_path]:::step
-    C --> D[write system.md + user.md<br/>prompts go through files, not argv]:::step
-    D --> E["run variant command in workspace<br/>pi -p --provider ollama --model gemma4:e4b<br/>--append-system-prompt system.md @user.md"]:::step
-    E --> PI([pi agent loop<br/>read · bash · edit · write tools]):::ext
-    PI <--> OL([Ollama on localhost:11434]):::ext
-    PI --> G{exit before<br/>max_seconds_per_task?}
-    G -- no --> H[record exit = timeout]:::step
-    G -- yes --> I[evaluate declarative validators<br/>against the workspace]:::step
-    H --> I
-    I --> J[task_success = exit 0<br/>and all scored validators pass]:::step
-    J --> K[[append JSON line to<br/>runs/pi_smoke/results.jsonl]]:::out
-    K --> M[[summary table +<br/>task_success per variant]]:::out
+    A([TaskJob + optional Playground overrides]) --> P[effective prompt, model, tool policy, timeout]:::step
+    P --> B["span setup_workspace:<br/>copy fixture into a fresh temp dir"]:::step
+    B --> C["span agent_session:<br/>render messages, pick adapter"]:::step
+    C --> M{adapter}
+    M -- mock --> MK[scripted ops, seeded RNG,<br/>simulated clock]:::step
+    M -- generic_cli --> CL["run command (no shell), placeholders,<br/>stream stdout, kill tree on timeout/cancel"]:::step
+    CL --> PI([pi --mode json]):::ext
+    PI --> ING[pi events → turn / llm_call / tool_call spans]:::step
+    MK --> V
+    ING --> V
+    CL --> V["span validators:<br/>one validator span per check"]:::step
+    V --> S[safety scan of tool calls:<br/>blocked tools/commands, outside paths]:::step
+    S --> SC["span scoring: task_success,<br/>pass rate, steps, tokens"]:::step
+    SC --> K[keep final workspace + logs<br/>per artifacts settings]:::step
+    K --> W[[TraceStore.append:<br/>traces.jsonl + results.jsonl + index rows]]:::out
+```
+
+## 5. Trace store
+
+JSONL files are the source of truth; the SQLite index can be rebuilt from them with
+`agent-ab reindex`.
+
+```mermaid
+flowchart LR
+    classDef file fill:#0b0d10,stroke:#8cc8ff,color:#e8eaed
+    classDef db fill:#15181d,stroke:#4fae7a,color:#f5f7fa
+
+    subgraph RunDir["runs/&lt;run_id&gt;/"]
+        RJ[run.json<br/>RunInfo + progress]:::file
+        TJ[traces.jsonl<br/>one Trace per line]:::file
+        RS[results.jsonl<br/>one TaskRunResult per line]:::file
+        SJ[summary.json<br/>RunSummary]:::file
+        WS[workspaces/…<br/>final files + agent logs]:::file
+    end
+    subgraph Index["runs/agent_ab.sqlite"]
+        R[(runs)]:::db
+        T[("task_runs<br/>trace byte offset")]:::db
+        SP[("spans<br/>kind · status · duration")]:::db
+    end
+    RJ --> R
+    SJ --> R
+    RS --> T
+    TJ -- offset --> T
+    TJ --> SP
+    T -- seek(offset) --> TJ
+```
+
+## 6. GUI and API
+
+```mermaid
+flowchart LR
+    classDef page fill:#15181d,stroke:#8cc8ff,color:#f5f7fa
+    classDef api fill:#0b0d10,stroke:#4fae7a,color:#e8eaed
+
+    EXP[Experiments]:::page -- "POST /api/runs" --> RUNS[Runs]:::page
+    RUNS -- "GET /api/runs/{id} (polled)" --> RUN[Run detail<br/>comparison · gates · matrix · table]:::page
+    RUN --> TR[Trace<br/>tree · waterfall · detail · files]:::page
+    RUN --> CMP[Compare A vs B]:::page
+    TR --> CMP
+    TR -- "Open in Playground" --> PG[Playground<br/>edit · replay · save]:::page
+    PG -- "POST /api/playground/runs" --> RUN
+    PG -- "POST /api/playground/candidates" --> NEW[[new prompts/*.yaml +<br/>experiments/*__C.yaml]]:::api
+    PG -- "POST /api/playground/views" --> VIEWS[[runs/playground_views/*.json]]:::api
 ```

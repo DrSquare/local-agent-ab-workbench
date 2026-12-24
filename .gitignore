@@ -19,3 +19,6 @@ venv/
 # pi agent runtime state (credentials, sessions) written into the repo-local config dir
 integrations/pi/agent/auth.json
 integrations/pi/agent/sessions/
+
+# Task fixtures may contain folders named build/ on purpose
+!taskpacks/**/workspaces/**/build/

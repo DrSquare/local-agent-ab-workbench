@@ -6,21 +6,18 @@ This repository is designed to be friendly for Codex-style coding agents.
 
 Build a local offline A/B testing and debugging workbench for desktop AI agents.
 
-## Current module
+## Current modules
 
-Modules 1 and 2 implement only schemas and validation:
+- Modules 1-2: schemas and validation (experiment, prompt object, taskpack, validator
+  contracts, metric registry, playground and tracing contracts, CLI validators).
+- Module 3: `agent_ab.telemetry` — trace/span schema, recorder, JSONL + SQLite trace store.
+- Module 4: `agent_ab.runner` — runner core, `mock` and `generic_cli` adapters, validator
+  executor, metrics and gates. This is the only package that executes agents.
+- Modules 5-6: `agent_ab.server` — FastAPI app (127.0.0.1 only), background runs, Playground.
+- Modules 7-9: `agent_ab/web` — dependency-free HTML/CSS/JS GUI.
 
-- Experiment config
-- Prompt Object config
-- TaskPack config
-- TaskCase config
-- Declarative task validator contracts
-- AgentEval-inspired metric registry
-- Playground config contract
-- Tracing config contract
-- CLI validators
-
-Do not add real agent execution inside Modules 1 or 2.
+Agent execution belongs in `agent_ab.runner` only. Schemas must not execute anything.
+Treat all agent output as untrusted: the GUI inserts it as text, never as HTML.
 
 ## Coding rules
 
@@ -40,8 +37,11 @@ pytest
 agent-ab validate-experiment experiments/demo_openclaw_prompt_ab.yaml
 agent-ab validate-taskpack taskpacks/desktop_basics/tasks.yaml
 agent-ab metrics
+agent-ab run experiments/demo_mock_ab.yaml
+agent-ab serve
 ```
 
 ## Next recommended task
 
-Implement Module 3: telemetry schema + trace store.
+Module 11: enforce guardrails (allowed paths, blocked commands, network policy) while agents
+run, instead of only detecting violations in traces afterwards.

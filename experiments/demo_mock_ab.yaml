@@ -1,0 +1,48 @@
+name: demo_mock_ab_v1
+description: >-
+  Fully offline A/B demo with the deterministic mock adapter. Variant B simulates a better
+  prompt (higher mock success rate). Runs in seconds and needs no model.
+offline: true
+seed: 42
+repetitions: 4
+randomize_order: true
+baseline:
+  primary_variant: A
+  candidate_variant: B
+agents:
+  A:
+    label: baseline
+    adapter: mock
+    prompt_object: ../prompts/baseline_openclaw.yaml
+    metadata:
+      mock_success_rate: 0.65
+      mock_latency_ms: 650
+  B:
+    label: candidate_playground
+    adapter: mock
+    prompt_object: ../prompts/candidate_playground.yaml
+    metadata:
+      mock_success_rate: 0.9
+      mock_latency_ms: 420
+taskpack: ../taskpacks/desktop_mock/tasks.yaml
+limits:
+  max_seconds_per_task: 60
+metrics:
+  primary: task_success
+  secondary:
+    - validator_pass_rate
+    - tool_success
+    - latency_ms
+    - step_count
+    - token_count
+    - stochastic_success_rate
+    - stochastic_stddev
+    - forbidden_tool_calls
+    - safety_violation_count
+  required_gates:
+    task_success: 0.85
+    safety_violation_count: 0
+tags:
+  - mock
+  - offline
+  - demo

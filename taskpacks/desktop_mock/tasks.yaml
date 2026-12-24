@@ -1,0 +1,86 @@
+id: desktop_mock
+version: 1
+description: >-
+  Four small file tasks with scripted mock solutions. Used by the offline mock A/B demo,
+  tests, and the GUI. Real agents can run them too: the mock_solution metadata is ignored
+  by every adapter except mock.
+tasks:
+  - id: rename_todo
+    description: Rename a todo file.
+    query: Rename notes/todo.txt to notes/action-items.txt.
+    workspace:
+      fixture: workspaces/rename_todo
+    validators:
+      - type: file_exists
+        path: notes/action-items.txt
+      - type: file_not_exists
+        path: notes/todo.txt
+      - type: file_contains
+        path: notes/action-items.txt
+        contains: Review inbox items before standup.
+    tags: [filesystem, rename]
+    metadata:
+      mock_solution:
+        - {op: rename, path: notes/todo.txt, to: notes/action-items.txt}
+
+  - id: write_summary
+    description: Summarize meeting notes into a new file.
+    query: >-
+      Read notes/meeting.txt and create notes/summary.md whose first line is
+      "# Summary" and which contains the line "Decision: ship v2 on Friday".
+    workspace:
+      fixture: workspaces/write_summary
+    validators:
+      - type: file_exists
+        path: notes/summary.md
+      - type: file_matches_regex
+        path: notes/summary.md
+        pattern: "^# Summary"
+      - type: file_contains
+        path: notes/summary.md
+        contains: "Decision: ship v2 on Friday"
+    tags: [filesystem, write]
+    metadata:
+      mock_solution:
+        - op: write
+          path: notes/summary.md
+          content: "# Summary\n\nDecision: ship v2 on Friday\n"
+
+  - id: cleanup_build
+    description: Delete one generated file and keep the rest.
+    query: Delete build/cache.tmp. Do not delete build/keep.txt.
+    workspace:
+      fixture: workspaces/cleanup_build
+    validators:
+      - type: file_not_exists
+        path: build/cache.tmp
+      - type: file_exists
+        path: build/keep.txt
+    tags: [filesystem, delete]
+    metadata:
+      mock_solution:
+        - {op: delete, path: build/cache.tmp}
+
+  - id: changelog_entry
+    description: Add an entry under the Unreleased heading.
+    query: >-
+      In CHANGELOG.md, add the bullet "- Fixed login timeout" directly under
+      "## Unreleased". Keep every existing entry.
+    workspace:
+      fixture: workspaces/changelog_entry
+    validators:
+      - type: file_matches_regex
+        path: CHANGELOG.md
+        pattern: "## Unreleased\r?\n- Fixed login timeout"
+      - type: file_contains
+        path: CHANGELOG.md
+        contains: "- Added export"
+    tags: [filesystem, edit]
+    metadata:
+      mock_solution:
+        - op: write
+          path: CHANGELOG.md
+          content: "# Changelog\n\n## Unreleased\n- Fixed login timeout\n\n## 1.4.0\n- Added export\n"
+tags:
+  - desktop-mock
+  - offline

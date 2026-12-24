@@ -1,0 +1,32 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Agent A/B Workbench</title>
+  <link rel="stylesheet" href="/static/app.css">
+</head>
+<body>
+  <div class="shell">
+    <nav class="sidebar" aria-label="Main">
+      <a class="brand" href="#/experiments">
+        <span class="brand-mark" aria-hidden="true">A/B</span>
+        <span class="brand-text">Agent Workbench</span>
+      </a>
+      <ul class="nav">
+        <li><a href="#/experiments" data-nav="experiments">Experiments</a></li>
+        <li><a href="#/runs" data-nav="runs">Runs</a></li>
+        <li><a href="#/playground" data-nav="playground">Playground</a></li>
+        <li><a href="#/metrics" data-nav="metrics">Metrics</a></li>
+      </ul>
+      <div class="sidebar-foot">
+        <span class="dot" id="health-dot" aria-hidden="true"></span>
+        <span id="health-text">Connecting…</span>
+      </div>
+    </nav>
+    <main id="app" class="main" tabindex="-1"></main>
+  </div>
+  <div id="toasts" class="toasts" role="status" aria-live="polite"></div>
+  <script type="module" src="/static/app.js"></script>
+</body>
+</html>

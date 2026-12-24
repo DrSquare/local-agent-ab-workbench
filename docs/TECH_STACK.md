@@ -128,6 +128,16 @@ These choices are appropriate after task, trace, and run-result contracts exist.
 Avoid adding the backend stack before Module 5 unless a schema module has a
 clear reason to test API contracts.
 
+## Implemented Frontend (deviation from the plan below)
+
+Modules 7-9 ship as plain HTML, CSS, and ES-module JavaScript in `src/agent_ab/web/`, served
+by the FastAPI backend. There is no npm build, no node_modules, and no request to any host
+other than the local server. Reasons: the install stays offline and small, and the
+workbench's views (tables, a span tree, a waterfall, form editors) do not need a framework yet.
+If the UI outgrows this, the React + Vite plan below still applies; the JSON API is the contract.
+
+Backend additions: FastAPI and uvicorn as the optional `gui` extra (`pip install -e '.[gui]'`).
+
 ## Deferred Frontend Stack
 
 These choices are for the UI phase, not the schema modules.
