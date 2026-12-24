@@ -6,6 +6,46 @@ This repository currently implements:
 
 - **Module 1: Experiment + Prompt Object schema**
 - **Module 2: TaskPack schema + validator contracts**
+- **Module 3: Telemetry schema + trace store** (`agent_ab.telemetry`)
+- **Module 4: Runner core, mock and CLI adapters, validator executor, metrics** (`agent_ab.runner`)
+- **Modules 5–6: Local API and Playground backend** (`agent_ab.server`, FastAPI on 127.0.0.1)
+- **Modules 7–9: Web GUI** (`agent_ab/web`): experiments, runs, trace viewer, A/B compare, Playground
+
+## Quick start: GUI
+
+```bash
+python -m pip install -e '.[gui]'
+agent-ab run experiments/demo_mock_ab.yaml      # offline mock A/B, about 2 seconds
+agent-ab serve --open                           # http://127.0.0.1:8765
+```
+
+| Page | What it shows |
+|---|---|
+| Experiments | Every `experiments/*.yaml`, its variants, adapters, and models; start a run with chosen variants, tasks, and repetitions |
+| Runs | All runs with live progress; per-run variant comparison (metric, A, B, Δ coloured by the metric's goal), gates, a task × variant outcome matrix, and a filterable task-run table |
+| Trace | Span tree with a timing waterfall, filters by span kind and errors, sort by duration, a detail pane for model calls, tool calls, validators (expected vs. observed), and the kept final workspace; export as JSON |
+| Compare | Two traces side by side, with validators whose outcome differs marked |
+| Playground | Edit one variant's messages, model, parameters, tool policy, and timeout; replay one task; compare with the source trace; save the edit as a new PromptObject plus a copy of the experiment with it as candidate; save and reload views |
+| Metrics | The metric registry, marking which metrics the runner computes |
+
+The server binds to 127.0.0.1 only. The GUI is plain HTML, CSS, and JavaScript served by the
+backend: no build step and no requests to other hosts.
+
+## Run experiments from the CLI
+
+```bash
+agent-ab run experiments/demo_mock_ab.yaml -v B -t rename_todo -n 2   # filter variants/tasks, set repetitions
+agent-ab runs                                                         # list stored runs
+agent-ab show-run <run-id>                                            # summary + failed task runs
+agent-ab reindex                                                      # rebuild the SQLite index from JSONL
+```
+
+Runs are stored under `runs/<run-id>/`: `run.json`, `traces.jsonl` (one trace per task run),
+`results.jsonl`, `summary.json`, and the final workspace of each task run under `workspaces/`.
+`runs/agent_ab.sqlite` is an index over those files and can be rebuilt at any time.
+
+Runnable adapters: `mock` (deterministic, offline) and `generic_cli` (any command-line agent).
+`openclaw_cli`, `openclaw_gateway`, and `local_http` variants validate but do not run yet.
 
 ## What Module 1 includes
 
@@ -24,7 +64,7 @@ This repository currently implements:
 
 ```bash
 cd local-agent-ab-workbench
-python -m pip install -e '.[dev]'
+python -m pip install -e '.[dev]'   # add ,gui for the web GUI
 ```
 
 ## Validate the demo experiment
@@ -85,7 +125,10 @@ agent-ab-workbench/
     PLAN.md
     TECH_STACK.md
   experiments/
+    demo_mock_ab.yaml
     demo_openclaw_prompt_ab.yaml
+    pi_smoke.yaml
+  integrations/pi/agent/models.json
   prompts/
     baseline_openclaw.yaml
     candidate_playground.yaml
@@ -93,10 +136,17 @@ agent-ab-workbench/
     desktop_basics/
       tasks.yaml
       workspaces/
+    desktop_mock/
+      tasks.yaml
+      workspaces/
   src/agent_ab/
     cli.py
     config.py
     ui.py
+    telemetry/       Module 3: trace schema, recorder, JSONL + SQLite store
+    runner/          Module 4: runner core, adapters, validators, metrics
+    server/          Modules 5-6: FastAPI app, background runs, Playground
+    web/             Modules 7-9: GUI (index.html, app.css, app.js)
     schemas/
       common.py
       experiment.py
@@ -107,6 +157,10 @@ agent-ab-workbench/
     test_module1_schemas.py
     test_module2_tasks.py
     test_review_fixes.py
+    test_module3_telemetry.py
+    test_module4_runner.py
+    test_server.py
+    fixtures/        real pi event stream, fake CLI agent
   tests_tdd/
     README.md
 ```
@@ -117,24 +171,31 @@ In a terminal, results appear as panels on a near-black background with high-con
 Piped or redirected output is plain `label: value` lines (first line `OK <kind>=<name>`, or
 `FAILED ...` on stderr with exit code 1), so it can be grepped or saved. `NO_COLOR` is honored.
 
-## Smoke test with the pi coding agent
+## Real agent: the pi coding agent
 
 `experiments/pi_smoke.yaml` runs the demo taskpack through the [pi](https://www.npmjs.com/package/@earendil-works/pi-coding-agent)
-coding agent (`pi -p`) against a local Ollama model, as an A/B of the baseline and candidate
-prompt objects. The harness lives outside the package because Modules 1–2 must not execute agents.
+coding agent against a local Ollama model, as an A/B of the baseline and candidate prompt objects.
 
 ```bash
 ollama pull gemma4:e4b          # or edit the model in integrations/pi/agent/models.json
-python scripts/pi_smoke_run.py experiments/pi_smoke.yaml
+agent-ab run experiments/pi_smoke.yaml
 ```
 
-pi reads its provider config from `integrations/pi/agent/` (via `PI_CODING_AGENT_DIR`), so your
-global pi settings are untouched. Results are appended to `runs/pi_smoke/results.jsonl`.
+The `generic_cli` adapter substitutes `{model}`, `{provider}`, `{workspace}`,
+`{system_prompt_file}`, and `{user_prompt_file}` in the variant's `command`; without a prompt-file
+placeholder the prompt goes to stdin. With `metadata.trace_ingest: pi_json` and `--mode json`,
+pi's event stream becomes turn, model-call, and tool-call spans. pi reads its provider config from
+`integrations/pi/agent/` (via `PI_CODING_AGENT_DIR`), so your global pi settings are untouched.
 
 ## Architecture
 
 Flowcharts of the system, the config model, validation, and a single run: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
 
-## Next module
+## Not built yet
 
-Module 3 should add the telemetry schema and trace store so future runner work can emit typed local spans.
+- Module 10: an OpenClaw adapter.
+- Module 11: guardrail enforcement. Blocked commands, forbidden tools, and paths outside the
+  workspace are detected in traces after a run and counted in `safety_violation_count`, but
+  nothing stops an agent while it runs. Run real agents only on tasks you would let them do.
+- Judge-based metrics (plan quality, RAG, DAG, responsible-AI). They are listed in the registry
+  and shown as not computed.

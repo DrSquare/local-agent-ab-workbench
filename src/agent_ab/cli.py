@@ -1,4 +1,4 @@
-"""CLI for Module 1 schema validation and inspection."""
+"""agent-ab CLI: validate configs, run experiments, inspect runs, and serve the GUI."""
 
 from __future__ import annotations
 
@@ -169,6 +169,196 @@ def render_prompt_command(
 
     for message in messages:
         message_block(message.role, message.content)
+
+
+def _store_for(experiment_path: Path | None, runs_dir: Path | None):
+    from agent_ab.config import load_experiment
+    from agent_ab.telemetry.store import TraceStore
+
+    if runs_dir is not None:
+        return TraceStore(runs_dir)
+    if experiment_path is not None:
+        artifacts = load_experiment(experiment_path).artifacts
+        return TraceStore(Path(artifacts.root), Path(artifacts.sqlite_path))
+    return TraceStore(Path("runs"))
+
+
+@app.command("run")
+def run_command(
+    path: Annotated[Path, typer.Argument(help="Path to experiment YAML.")],
+    variant: Annotated[
+        list[str] | None, typer.Option("--variant", "-v", help="Variant id to run. May repeat.")
+    ] = None,
+    task: Annotated[
+        list[str] | None, typer.Option("--task", "-t", help="Task id to run. May repeat.")
+    ] = None,
+    repetitions: Annotated[
+        int | None, typer.Option("--repetitions", "-n", min=1, help="Override repetitions.")
+    ] = None,
+    runs_dir: Annotated[
+        Path | None,
+        typer.Option(help="Trace store directory (default: experiment artifacts.root)."),
+    ] = None,
+) -> None:
+    """Run an experiment's variants over its taskpack and store traces (Module 4)."""
+
+    from agent_ab.runner import ExperimentRunner
+
+    try:
+        store = _store_for(path, runs_dir)
+        runner = ExperimentRunner(path, store)
+        jobs = runner.plan(variant, task, repetitions)
+    except (ConfigLoadError, ValueError) as exc:
+        failure("Run", str(exc))
+        raise typer.Exit(code=1) from exc
+
+    console.print(Text(f"Running {runner.experiment.name}: {len(jobs)} task runs"))
+
+    def progress(done: int, total: int, result) -> None:
+        mark = "pass" if result.task_success else "FAIL"
+        note = f"  {result.error}" if result.error else ""
+        console.print(
+            Text(
+                f"[{done}/{total}] {mark}  {result.variant} {result.task_id} "
+                f"rep {result.repetition}  {result.latency_ms / 1000:.2f}s{note}"
+            )
+        )
+
+    info, summary = runner.run(
+        variants=variant, task_ids=task, repetitions=repetitions, on_progress=progress
+    )
+    _print_summary(summary)
+    console.print(Text(f"Run {info.run_id} {info.status}; traces in {store.run_dir(info.run_id)}"))
+    if info.status != "completed":
+        raise typer.Exit(code=1)
+
+
+def _print_summary(summary) -> None:
+    if summary is None:
+        return
+    variants = list(summary.variants)
+    table = data_table(f"Run summary: {summary.experiment}", ["Metric", *variants], wide=None)
+    names = list(summary.variants[variants[0]].metrics) if variants else []
+    for name in names:
+        spec = AGENTEVAL_METRIC_REGISTRY.get(name)
+        cells = []
+        for v in variants:
+            value = summary.variants[v].metrics[name].value
+            if value is None:
+                cells.append("-")
+            elif spec is not None and spec.unit == "ratio":
+                cells.append(f"{value:.1%}")
+            else:
+                cells.append(f"{value:,.2f}")
+        table.add_row(name, *cells)
+    gates = [
+        "gates",
+        *("passed" if summary.variants[v].gates_passed else "FAILED" for v in variants),
+    ]
+    table.add_row(*gates)
+    console.print(table)
+    if summary.primary_delta is not None:
+        console.print(
+            Text(
+                f"{summary.primary_metric}: {summary.candidate_variant} - "
+                f"{summary.baseline_variant} = {summary.primary_delta:+.3f}"
+            )
+        )
+
+
+@app.command("runs")
+def runs_command(
+    runs_dir: Annotated[Path, typer.Option(help="Trace store directory.")] = Path("runs"),
+) -> None:
+    """List stored runs."""
+
+    store = _store_for(None, runs_dir)
+    table = data_table(
+        "Runs", ["Run", "Kind", "Experiment", "Status", "Task runs", "Started"], wide="Run"
+    )
+    for info in store.list_runs():
+        table.add_row(
+            info.run_id,
+            str(info.kind),
+            info.experiment,
+            str(info.status),
+            f"{info.metadata.get('completed_task_runs', 0)}/{info.planned_task_runs}",
+            info.started_at.strftime("%Y-%m-%d %H:%M:%S"),
+        )
+    console.print(table)
+
+
+@app.command("show-run")
+def show_run_command(
+    run_id: Annotated[str, typer.Argument(help="Run id from `agent-ab runs`.")],
+    runs_dir: Annotated[Path, typer.Option(help="Trace store directory.")] = Path("runs"),
+) -> None:
+    """Print a run's summary and failed task runs."""
+
+    from agent_ab.telemetry.store import TraceStoreError
+
+    store = _store_for(None, runs_dir)
+    try:
+        info = store.get_run(run_id)
+    except TraceStoreError as exc:
+        failure("Run", str(exc))
+        raise typer.Exit(code=1) from exc
+    success("run", info.run_id, [("Experiment", info.experiment), ("Status", str(info.status))])
+    _print_summary(store.get_summary(run_id))
+    failed = store.list_results(run_id, success=False)
+    if failed:
+        table = data_table(
+            "Failed task runs", ["Variant", "Task", "Rep", "Trace", "Reason"], wide="Reason"
+        )
+        for r in failed:
+            reason = r.error or "; ".join(
+                f"{v.type}({v.path}): {v.detail}" for v in r.validators if v.outcome == "fail"
+            )
+            table.add_row(r.variant, r.task_id, str(r.repetition), r.trace_id[:12], reason)
+        console.print(table)
+
+
+@app.command("reindex")
+def reindex_command(
+    runs_dir: Annotated[Path, typer.Option(help="Trace store directory.")] = Path("runs"),
+) -> None:
+    """Rebuild the SQLite index from the JSONL trace files."""
+
+    count = _store_for(None, runs_dir).reindex()
+    success("reindex", str(runs_dir), [("Traces indexed", str(count))])
+
+
+@app.command("serve")
+def serve_command(
+    project: Annotated[
+        Path, typer.Option(help="Project root holding experiments/ and prompts/.")
+    ] = Path("."),
+    runs_dir: Annotated[
+        Path | None, typer.Option(help="Trace store directory (default: <project>/runs).")
+    ] = None,
+    port: Annotated[int, typer.Option(min=1, max=65535)] = 8765,
+    open_browser: Annotated[
+        bool, typer.Option("--open/--no-open", help="Open the GUI in a browser.")
+    ] = False,
+) -> None:
+    """Serve the workbench GUI and local API on http://127.0.0.1 only."""
+
+    try:
+        import uvicorn
+
+        from agent_ab.server.app import create_app
+    except ImportError as exc:
+        failure("Serve", "the GUI needs extra packages: pip install -e '.[gui]'")
+        raise typer.Exit(code=1) from exc
+
+    url = f"http://127.0.0.1:{port}"
+    console.print(Text(f"Agent A/B Workbench at {url}  (Ctrl+C to stop)"))
+    if open_browser:
+        import threading
+        import webbrowser
+
+        threading.Timer(1.0, lambda: webbrowser.open(url)).start()
+    uvicorn.run(create_app(project, runs_dir), host="127.0.0.1", port=port, log_level="warning")
 
 
 def _is_closed_pipe(exc: OSError) -> bool:
