@@ -96,6 +96,7 @@ agent-ab-workbench/
   src/agent_ab/
     cli.py
     config.py
+    ui.py
     schemas/
       common.py
       experiment.py
@@ -105,9 +106,34 @@ agent-ab-workbench/
   tests/
     test_module1_schemas.py
     test_module2_tasks.py
+    test_review_fixes.py
   tests_tdd/
     README.md
 ```
+
+## CLI output
+
+In a terminal, results appear as panels on a near-black background with high-contrast text.
+Piped or redirected output is plain `label: value` lines (first line `OK <kind>=<name>`, or
+`FAILED ...` on stderr with exit code 1), so it can be grepped or saved. `NO_COLOR` is honored.
+
+## Smoke test with the pi coding agent
+
+`experiments/pi_smoke.yaml` runs the demo taskpack through the [pi](https://www.npmjs.com/package/@earendil-works/pi-coding-agent)
+coding agent (`pi -p`) against a local Ollama model, as an A/B of the baseline and candidate
+prompt objects. The harness lives outside the package because Modules 1–2 must not execute agents.
+
+```bash
+ollama pull gemma4:e4b          # or edit the model in integrations/pi/agent/models.json
+python scripts/pi_smoke_run.py experiments/pi_smoke.yaml
+```
+
+pi reads its provider config from `integrations/pi/agent/` (via `PI_CODING_AGENT_DIR`), so your
+global pi settings are untouched. Results are appended to `runs/pi_smoke/results.jsonl`.
+
+## Architecture
+
+Flowcharts of the system, the config model, validation, and a single run: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
 
 ## Next module
 

@@ -1,0 +1,43 @@
+name: pi_smoke_ab_v1
+description: >-
+  Smoke test of the workbench contracts with the pi coding agent (pi -p) against a
+  local Ollama model. Run with scripts/pi_smoke_run.py; the agent_ab package itself
+  does not execute agents yet.
+offline: true
+seed: 7
+repetitions: 1
+randomize_order: false
+baseline:
+  primary_variant: A
+  candidate_variant: B
+agents:
+  A:
+    label: pi_baseline_prompt
+    adapter: generic_cli
+    prompt_object: ../prompts/baseline_openclaw.yaml
+    command: pi -p --no-session --offline --no-context-files --no-skills --no-extensions --provider ollama --model gemma4:e4b --tools read,bash,edit,write
+    env:
+      PI_CODING_AGENT_DIR: ../integrations/pi/agent
+  B:
+    label: pi_candidate_prompt
+    adapter: generic_cli
+    prompt_object: ../prompts/candidate_playground.yaml
+    command: pi -p --no-session --offline --no-context-files --no-skills --no-extensions --provider ollama --model gemma4:e4b --tools read,bash,edit,write
+    env:
+      PI_CODING_AGENT_DIR: ../integrations/pi/agent
+taskpack: ../taskpacks/desktop_basics/tasks.yaml
+limits:
+  max_seconds_per_task: 300
+  max_steps_per_task: 40
+  max_parallelism: 1
+  allow_network: false
+metrics:
+  primary: task_success
+  secondary:
+    - validator_pass_rate
+    - latency_ms
+  required_gates:
+    task_success: 0.85
+tags:
+  - pi
+  - smoke

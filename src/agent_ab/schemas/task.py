@@ -23,6 +23,15 @@ KNOWN_VALIDATOR_TYPES = {
     "file_matches_regex",
 }
 
+# Fields a built-in validator type would silently ignore; setting them is a config mistake.
+_UNUSED_VALIDATOR_FIELDS: dict[str, tuple[str, ...]] = {
+    "file_exists": ("contains", "pattern"),
+    "file_not_exists": ("contains", "pattern"),
+    "file_contains": ("pattern",),
+    "file_not_contains": ("pattern",),
+    "file_matches_regex": ("contains",),
+}
+
 
 def is_known_or_custom_validator_type(value: str) -> bool:
     return value in KNOWN_VALIDATOR_TYPES or bool(_CUSTOM_VALIDATOR_RE.match(value))
@@ -69,7 +78,9 @@ class TaskValidator(StrictBaseModel):
     type: str = Field(..., description="Known validator type or custom.<name>.")
     path: str | None = Field(default=None, description="Relative path inside the task workspace.")
     contains: str | None = Field(default=None, description="Literal text expected in a file.")
-    pattern: str | None = Field(default=None, description="Regular expression expected to match a file.")
+    pattern: str | None = Field(
+        default=None, description="Regular expression expected to match a file."
+    )
     description: str | None = None
     metadata: dict[str, Any] = Field(default_factory=dict)
 
@@ -79,8 +90,7 @@ class TaskValidator(StrictBaseModel):
         validator_type = _non_blank(value, "validator type")
         if not is_known_or_custom_validator_type(validator_type):
             raise ValueError(
-                f"unknown validator type '{validator_type}'. "
-                "Use a built-in type or custom.<name>."
+                f"unknown validator type '{validator_type}'. Use a built-in type or custom.<name>."
             )
         return validator_type
 
@@ -100,6 +110,13 @@ class TaskValidator(StrictBaseModel):
 
     @model_validator(mode="after")
     def required_fields_match_validator_type(self) -> TaskValidator:
+        unused = [
+            name
+            for name in _UNUSED_VALIDATOR_FIELDS.get(self.type, ())
+            if getattr(self, name) is not None
+        ]
+        if unused:
+            raise ValueError(f"validator type '{self.type}' does not use field(s): {unused}")
         if self.type in KNOWN_VALIDATOR_TYPES and self.path is None:
             raise ValueError(f"validator type '{self.type}' requires path")
         if self.type in {"file_contains", "file_not_contains"} and self.contains is None:
@@ -156,7 +173,7 @@ class TaskPack(IdentifierMixin):
         output_path.parent.mkdir(parents=True, exist_ok=True)
         output_path.write_text(
             yaml.safe_dump(
-                self.model_dump(mode="json", by_alias=True, exclude_none=True),
+                self.model_dump(mode="json", by_alias=True),
                 sort_keys=False,
                 allow_unicode=True,
             ),

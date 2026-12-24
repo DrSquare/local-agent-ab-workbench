@@ -216,7 +216,7 @@ class ExperimentConfig(StrictBaseModel):
         output_path.parent.mkdir(parents=True, exist_ok=True)
         output_path.write_text(
             yaml.safe_dump(
-                self.model_dump(mode="json", by_alias=True, exclude_none=True),
+                self.model_dump(mode="json", by_alias=True),
                 sort_keys=False,
                 allow_unicode=True,
             ),

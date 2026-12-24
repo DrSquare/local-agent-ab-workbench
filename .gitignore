@@ -15,3 +15,7 @@ runs/
 # Virtual environments
 .venv/
 venv/
+
+# pi agent runtime state (credentials, sessions) written into the repo-local config dir
+integrations/pi/agent/auth.json
+integrations/pi/agent/sessions/
