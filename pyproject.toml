@@ -24,6 +24,10 @@ gui = [
   "fastapi>=0.110",
   "uvicorn>=0.29"
 ]
+eval = [
+  "deepeval>=4.3,<5",
+  "ollama>=0.4"
+]
 dev = [
   "pytest>=8.0",
   "ruff>=0.6",

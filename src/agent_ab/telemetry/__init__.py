@@ -3,6 +3,7 @@
 from agent_ab.telemetry.recorder import CapturePolicy, SpanHandle, TraceRecorder, redact
 from agent_ab.telemetry.records import (
     GateResult,
+    MetricScore,
     MetricValue,
     RunInfo,
     RunKind,
@@ -15,6 +16,7 @@ from agent_ab.telemetry.records import (
 from agent_ab.telemetry.schemas import (
     AgentSessionDetail,
     DesktopActionDetail,
+    EvaluatorDetail,
     LLMCallDetail,
     MessagePreview,
     ScoringDetail,
@@ -35,9 +37,11 @@ __all__ = [
     "AgentSessionDetail",
     "CapturePolicy",
     "DesktopActionDetail",
+    "EvaluatorDetail",
     "GateResult",
     "LLMCallDetail",
     "MessagePreview",
+    "MetricScore",
     "MetricValue",
     "RunInfo",
     "RunKind",

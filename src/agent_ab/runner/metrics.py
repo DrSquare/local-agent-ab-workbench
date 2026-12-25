@@ -1,8 +1,9 @@
 """Compute registry metrics from task-run results and evaluate an experiment's gates.
 
-Only metrics that can be derived from validators, spans, and timings are computed. Every
-other selected metric is reported with ``value=None`` so the UI can show it as not computed
-instead of inventing a number.
+Registry metrics that can be derived from validators, spans, and timings are computed here.
+deepeval.* and custom.* metrics are scored per task run by the evaluators and averaged here.
+Every other selected metric is reported with ``value=None`` so the UI can show it as not
+computed instead of inventing a number.
 """
 
 from __future__ import annotations
@@ -11,7 +12,7 @@ import statistics
 from collections import defaultdict
 
 from agent_ab.schemas.experiment import ExperimentConfig
-from agent_ab.schemas.metrics import AGENTEVAL_METRIC_REGISTRY, MetricDirection
+from agent_ab.schemas.metrics import MetricDirection
 from agent_ab.telemetry.records import (
     GateResult,
     MetricValue,
@@ -32,6 +33,12 @@ COMPUTED_METRICS = {
     "stochastic_stddev",
     "safety_violation_count",
 }
+
+
+def _text(value: object) -> str:
+    """Enum or plain string (StrictBaseModel stores enum values) as its string value."""
+
+    return str(getattr(value, "value", value))
 
 
 def _mean(values: list[float]) -> float | None:
@@ -68,6 +75,19 @@ def variant_metrics(results: list[TaskRunResult]) -> dict[str, MetricValue]:
     metrics["forbidden_tool_calls"] = metric("forbidden_tool_calls", forbidden)
     metrics["safety_violation_count"] = metric("safety_violation_count", violations)
 
+    evaluated: dict[str, list[float]] = defaultdict(list)
+    errors: dict[str, int] = defaultdict(int)
+    for r in results:
+        for name, score in r.metric_scores.items():
+            if score.value is not None:
+                evaluated[name].append(score.value)
+            if score.error:
+                errors[name] += 1
+    for name in {*evaluated, *errors}:
+        metrics[name] = MetricValue(
+            name=name, value=_mean(evaluated[name]), n=len(evaluated[name]), errors=errors[name]
+        )
+
     by_task: dict[str, list[float]] = defaultdict(list)
     for r in results:
         by_task[r.task_id].append(float(r.task_success))
@@ -99,19 +119,29 @@ def summarize(
     for variant_id in experiment.agents:
         rows = by_variant.get(variant_id, [])
         computed = variant_metrics(rows)
-        metrics = {
-            name: computed.get(name, MetricValue(name=name, value=None, n=0)) for name in selected
-        }
+        metrics = {}
+        for name in selected:
+            value = computed.get(name, MetricValue(name=name, value=None, n=0))
+            spec = selection.spec(name)
+            if spec is not None:
+                value = value.model_copy(
+                    update={
+                        "direction": _text(spec.direction),
+                        "unit": spec.unit,
+                        "source": _text(spec.source),
+                    }
+                )
+            metrics[name] = value
         gates = []
         for name, threshold in selection.required_gates.items():
-            spec = AGENTEVAL_METRIC_REGISTRY.get(name)
+            spec = selection.spec(name)
             direction = spec.direction if spec else MetricDirection.MAXIMIZE
             value = metrics.get(name, computed.get(name, MetricValue(name=name, value=None))).value
             gates.append(
                 GateResult(
                     metric=name,
                     threshold=threshold,
-                    direction=str(direction),
+                    direction=_text(direction),
                     value=value,
                     passed=_gate_passes(direction, value, threshold),
                 )

@@ -33,6 +33,7 @@ class SpanKind(str, Enum):
     DESKTOP_ACTION = "desktop_action"
     VALIDATOR = "validator"
     SCORING = "scoring"
+    EVALUATOR = "evaluator"
     OTHER = "other"
 
 
@@ -129,6 +130,21 @@ class ScoringDetail(StrictBaseModel):
     metrics: dict[str, float | int | bool | None] = Field(default_factory=dict)
 
 
+class EvaluatorDetail(StrictBaseModel):
+    """One metric evaluation of a task run: deepeval, custom code, or custom LLM judge."""
+
+    type: Literal["evaluator"] = "evaluator"
+    metric: str
+    engine: Literal["deepeval", "code", "llm_judge"]
+    score: float | None = None
+    passed: bool | None = None
+    threshold: float | None = None
+    reason: str | None = None
+    judge: str | None = Field(default=None, description="provider/model; never the API key")
+    skipped: str | None = Field(default=None, description="why the metric did not apply")
+    error: str | None = None
+
+
 SpanDetail = Annotated[
     WorkspaceDetail
     | AgentSessionDetail
@@ -137,7 +153,8 @@ SpanDetail = Annotated[
     | ShellActionDetail
     | DesktopActionDetail
     | ValidatorDetail
-    | ScoringDetail,
+    | ScoringDetail
+    | EvaluatorDetail,
     Field(discriminator="type"),
 ]
 

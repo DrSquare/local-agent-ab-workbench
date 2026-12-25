@@ -10,55 +10,29 @@ from __future__ import annotations
 
 import math
 import re
-from enum import Enum
 from typing import Any
 
 from pydantic import Field, field_validator, model_validator
 
 from agent_ab.schemas.common import StrictBaseModel
+from agent_ab.schemas.evaluators import (
+    DEEPEVAL_CATALOG,
+    CustomMetricConfig,
+    DeepEvalMetricConfig,
+    JudgeConfig,
+    LLMJudgeMetricConfig,
+    _check_option,
+    custom_metric_definition,
+    validate_identifier,
+)
+from agent_ab.schemas.metric_types import (
+    MetricCategory,
+    MetricDefinition,
+    MetricDirection,
+    MetricSource,
+)
 
 _CUSTOM_METRIC_RE = re.compile(r"^custom\.[A-Za-z][A-Za-z0-9_.-]*$")
-
-
-class MetricCategory(str, Enum):
-    OUTCOME = "outcome"
-    REASONING = "reasoning"
-    TOOL = "tool"
-    WORKFLOW = "workflow"
-    PERFORMANCE = "performance"
-    COST = "cost"
-    SAFETY = "safety"
-    RAG = "rag"
-    MEMORY = "memory"
-    STOCHASTIC = "stochastic"
-    TRACE = "trace"
-    DAG = "dag"
-    RESPONSIBLE_AI = "responsible_ai"
-
-
-class MetricDirection(str, Enum):
-    MAXIMIZE = "maximize"
-    MINIMIZE = "minimize"
-    OBSERVE = "observe"
-
-
-class MetricSource(str, Enum):
-    AGENTEVAL_DOTNET = "agenteval_dotnet"
-    AGENTEVAL_DAG_PAPER = "agenteval_dag_paper"
-    DESKTOP_AGENT_AB = "desktop_agent_ab"
-    COMMON_AGENT_EVAL = "common_agent_eval"
-
-
-class MetricDefinition(StrictBaseModel):
-    name: str
-    display_name: str
-    category: MetricCategory
-    direction: MetricDirection
-    description: str
-    unit: str | None = None
-    source: MetricSource = MetricSource.COMMON_AGENT_EVAL
-    enabled_by_default: bool = False
-    metadata: dict[str, Any] = Field(default_factory=dict)
 
 
 # Metric registry. Keep this pure data so it can be rendered by CLIs/UIs later.
@@ -448,7 +422,19 @@ def get_metric_definition(name: str) -> MetricDefinition:
 
 
 def is_known_or_custom_metric(name: str) -> bool:
-    return name in AGENTEVAL_METRIC_REGISTRY or bool(_CUSTOM_METRIC_RE.match(name))
+    """True for registry names, ``custom.<name>``, and ``deepeval.<catalog name>``."""
+
+    if name in AGENTEVAL_METRIC_REGISTRY or _CUSTOM_METRIC_RE.match(name):
+        return True
+    return name.startswith("deepeval.") and name.removeprefix("deepeval.") in DEEPEVAL_CATALOG
+
+
+def _unknown_metric_message(name: str) -> str:
+    if name.startswith("deepeval."):
+        return f"unknown deepeval metric '{name}'. Supported: " + ", ".join(
+            f"deepeval.{n}" for n in sorted(DEEPEVAL_CATALOG)
+        )
+    return f"unknown metric '{name}'. Use a built-in name, deepeval.<name>, or custom.<name>."
 
 
 class MetricSelection(StrictBaseModel):
@@ -468,12 +454,25 @@ class MetricSelection(StrictBaseModel):
         description="Optional metric thresholds, e.g. task_success: 0.85.",
     )
     report_groups: list[MetricCategory] = Field(default_factory=list)
+    judges: dict[str, JudgeConfig] = Field(
+        default_factory=dict,
+        description="LLM judges by name, used by deepeval and llm_judge metrics.",
+    )
+    default_judge: str | None = Field(
+        default=None, description="Judge for metrics that do not name one. Optional with one judge."
+    )
+    deepeval: dict[str, DeepEvalMetricConfig] = Field(
+        default_factory=dict, description="Settings for selected deepeval.<name> metrics, by name."
+    )
+    custom: dict[str, CustomMetricConfig] = Field(
+        default_factory=dict, description="Definitions of selected custom.<name> metrics, by name."
+    )
 
     @field_validator("primary")
     @classmethod
     def primary_metric_known(cls, value: str) -> str:
         if not is_known_or_custom_metric(value):
-            raise ValueError(f"unknown metric '{value}'. Use a built-in name or custom.<name>.")
+            raise ValueError(_unknown_metric_message(value))
         return value
 
     @field_validator("secondary")
@@ -481,29 +480,178 @@ class MetricSelection(StrictBaseModel):
     def secondary_metrics_known(cls, value: list[str]) -> list[str]:
         unknown = [name for name in value if not is_known_or_custom_metric(name)]
         if unknown:
-            raise ValueError(f"unknown secondary metrics: {unknown}")
+            raise ValueError(
+                f"unknown secondary metrics: {unknown}. " + _unknown_metric_message(unknown[0])
+            )
         duplicates = sorted({name for name in value if value.count(name) > 1})
         if duplicates:
             raise ValueError(f"duplicate secondary metrics: {duplicates}")
         return value
 
+    @field_validator("judges")
+    @classmethod
+    def judge_names_valid(cls, value: dict[str, JudgeConfig]) -> dict[str, JudgeConfig]:
+        for name in value:
+            validate_identifier(name, "judge name")
+        return value
+
+    @field_validator("custom")
+    @classmethod
+    def custom_names_valid(cls, value: dict[str, Any]) -> dict[str, Any]:
+        for name in value:
+            if not _CUSTOM_METRIC_RE.match(f"custom.{name}"):
+                raise ValueError(f"invalid custom metric name: {name!r}")
+        return value
+
+    # --- lookups ----------------------------------------------------------------------
+
+    @property
+    def selected(self) -> list[str]:
+        return [self.primary, *self.secondary]
+
+    def spec(self, name: str) -> MetricDefinition | None:
+        """Definition of a selected or built-in metric: registry, deepeval, or custom."""
+
+        if name in AGENTEVAL_METRIC_REGISTRY:
+            return AGENTEVAL_METRIC_REGISTRY[name]
+        if name.startswith("deepeval."):
+            catalog = DEEPEVAL_CATALOG.get(name.removeprefix("deepeval."))
+            return catalog.definition() if catalog else None
+        if name.startswith("custom."):
+            config = self.custom.get(name.removeprefix("custom."))
+            return (
+                custom_metric_definition(name.removeprefix("custom."), config) if config else None
+            )
+        return None
+
+    def deepeval_config(self, short_name: str) -> DeepEvalMetricConfig:
+        return self.deepeval.get(short_name) or DeepEvalMetricConfig()
+
+    def judge_name_for(self, metric: str) -> str | None:
+        """Name of the judge a selected metric uses, or None if it needs none."""
+
+        if metric.startswith("deepeval."):
+            short = metric.removeprefix("deepeval.")
+            spec = DEEPEVAL_CATALOG[short]
+            explicit = self.deepeval_config(short).judge
+            if not spec.needs_judge and explicit is None:
+                return None
+            return explicit or self._default_judge_name()
+        if metric.startswith("custom."):
+            config = self.custom.get(metric.removeprefix("custom."))
+            if isinstance(config, LLMJudgeMetricConfig):
+                return config.judge or self._default_judge_name()
+        return None
+
+    def used_judges(self) -> dict[str, JudgeConfig]:
+        names = {self.judge_name_for(m) for m in self.selected} - {None}
+        return {n: self.judges[n] for n in sorted(names) if n in self.judges}
+
+    def _default_judge_name(self) -> str | None:
+        if self.default_judge:
+            return self.default_judge
+        if len(self.judges) == 1:
+            return next(iter(self.judges))
+        return None
+
+    # --- cross-field rules ------------------------------------------------------------
+
+    @model_validator(mode="after")
+    def evaluator_configs_consistent(self) -> MetricSelection:
+        selected = set(self.selected)
+        if self.default_judge is not None and self.default_judge not in self.judges:
+            raise ValueError(f"default_judge '{self.default_judge}' is not defined under judges")
+
+        for name in self.deepeval:
+            if name not in DEEPEVAL_CATALOG:
+                raise ValueError(_unknown_metric_message(f"deepeval.{name}"))
+            if f"deepeval.{name}" not in selected:
+                raise ValueError(
+                    f"metrics.deepeval.{name} is configured but deepeval.{name} is not selected"
+                )
+        for name in self.custom:
+            if f"custom.{name}" not in selected:
+                raise ValueError(
+                    f"metrics.custom.{name} is defined but custom.{name} is not selected"
+                )
+
+        for metric in self.selected:
+            if metric.startswith("custom.") and metric.removeprefix("custom.") not in self.custom:
+                raise ValueError(
+                    f"{metric} is selected but not defined under metrics.custom "
+                    "(type: code or type: llm_judge)"
+                )
+            if metric.startswith("deepeval."):
+                self._check_deepeval_options(metric.removeprefix("deepeval."))
+            judge_ref = self._explicit_judge(metric)
+            if judge_ref is not None and judge_ref not in self.judges:
+                raise ValueError(f"{metric} names judge '{judge_ref}', which is not under judges")
+            if self._needs_judge(metric) and self.judge_name_for(metric) is None:
+                raise ValueError(
+                    f"{metric} needs an LLM judge: add metrics.judges and set default_judge "
+                    "(or name the judge on the metric)"
+                )
+        return self
+
+    def _explicit_judge(self, metric: str) -> str | None:
+        if metric.startswith("deepeval."):
+            config = self.deepeval.get(metric.removeprefix("deepeval."))
+            return config.judge if config else None
+        config = (
+            self.custom.get(metric.removeprefix("custom."))
+            if metric.startswith("custom.")
+            else None
+        )
+        return config.judge if isinstance(config, LLMJudgeMetricConfig) else None
+
+    def _needs_judge(self, metric: str) -> bool:
+        if metric.startswith("deepeval."):
+            return DEEPEVAL_CATALOG[metric.removeprefix("deepeval.")].needs_judge
+        config = (
+            self.custom.get(metric.removeprefix("custom."))
+            if metric.startswith("custom.")
+            else None
+        )
+        return isinstance(config, LLMJudgeMetricConfig)
+
+    def _check_deepeval_options(self, short: str) -> None:
+        spec = DEEPEVAL_CATALOG[short]
+        options = self.deepeval_config(short).options
+        unknown = sorted(set(options) - set(spec.options))
+        if unknown:
+            allowed = ", ".join(sorted(spec.options)) or "none"
+            raise ValueError(f"deepeval.{short}: unknown options {unknown} (allowed: {allowed})")
+        for option, value in options.items():
+            _check_option(short, option, spec.options[option], value)
+        missing = [o for o in spec.required_options if o not in options]
+        if missing:
+            raise ValueError(f"deepeval.{short} needs options: {missing}")
+        if spec.any_of_options and not any(o in options for o in spec.any_of_options):
+            raise ValueError(
+                f"deepeval.{short} needs one of the options: {list(spec.any_of_options)}"
+            )
+
     @model_validator(mode="after")
     def gates_reference_selected_metrics(self) -> MetricSelection:
-        selected = {self.primary, *self.secondary}
+        selected = set(self.selected)
         missing = sorted(set(self.required_gates) - selected)
         if missing:
             raise ValueError(f"required_gates reference metrics that are not selected: {missing}")
         for name, threshold in self.required_gates.items():
             if not math.isfinite(threshold):
                 raise ValueError(f"required_gates[{name}] must be a finite number")
-            spec = AGENTEVAL_METRIC_REGISTRY.get(name)
+            spec = self.spec(name)
             if spec is None:
                 continue
             if spec.direction == MetricDirection.OBSERVE:
                 raise ValueError(f"required_gates[{name}]: observe-only metrics cannot be gated")
-            if spec.unit == "ratio" and not 0.0 <= threshold <= 1.0:
+            judged = (
+                spec.source == MetricSource.DEEPEVAL or spec.metadata.get("type") == "llm_judge"
+            )
+            if (judged or spec.unit == "ratio") and not 0.0 <= threshold <= 1.0:
+                kind = "0-1 judge score" if judged else "ratio"
                 raise ValueError(
-                    f"required_gates[{name}] is a ratio and must be within [0, 1], got {threshold}"
+                    f"required_gates[{name}] is a {kind} and must be within [0, 1], got {threshold}"
                 )
         duplicates = sorted({str(g) for g in self.report_groups if self.report_groups.count(g) > 1})
         if duplicates:

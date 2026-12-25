@@ -18,6 +18,8 @@ tasks:
       - type: file_contains
         path: notes/action-items.txt
         contains: Review inbox items before standup.
+    reference:
+      expected_tools: [bash]
     tags: [filesystem, rename]
     metadata:
       mock_solution:
@@ -39,6 +41,8 @@ tasks:
       - type: file_contains
         path: notes/summary.md
         contains: "Decision: ship v2 on Friday"
+    reference:
+      expected_tools: [write_file]
     tags: [filesystem, write]
     metadata:
       mock_solution:
@@ -56,6 +60,8 @@ tasks:
         path: build/cache.tmp
       - type: file_exists
         path: build/keep.txt
+    reference:
+      expected_tools: [bash]
     tags: [filesystem, delete]
     metadata:
       mock_solution:
@@ -75,6 +81,8 @@ tasks:
       - type: file_contains
         path: CHANGELOG.md
         contains: "- Added export"
+    reference:
+      expected_tools: [write_file]
     tags: [filesystem, edit]
     metadata:
       mock_solution:

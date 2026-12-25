@@ -26,7 +26,7 @@ agent-ab serve --open                           # http://127.0.0.1:8765
 | Trace | Span tree with a timing waterfall, filters by span kind and errors, sort by duration, a detail pane for model calls, tool calls, validators (expected vs. observed), and the kept final workspace; export as JSON |
 | Compare | Two traces side by side, with validators whose outcome differs marked |
 | Playground | Edit one variant's messages, model, parameters, tool policy, and timeout; replay one task; compare with the source trace; save the edit as a new PromptObject plus a copy of the experiment with it as candidate; save and reload views |
-| Metrics | The metric registry, marking which metrics the runner computes |
+| Metrics | The built-in registry and the deepeval catalog, marking which metrics run and which need a judge |
 
 The server binds to 127.0.0.1 only. The GUI is plain HTML, CSS, and JavaScript served by the
 backend: no build step and no requests to other hosts.
@@ -46,6 +46,80 @@ Runs are stored under `runs/<run-id>/`: `run.json`, `traces.jsonl` (one trace pe
 
 Runnable adapters: `mock` (deterministic, offline) and `generic_cli` (any command-line agent).
 `openclaw_cli`, `openclaw_gateway`, and `local_http` variants validate but do not run yet.
+
+## Metrics: built-in, deepeval, and custom
+
+An experiment's `metrics` section selects three kinds of metric. Each run reports all of them
+side by side, with A/B deltas and gates:
+
+| Kind | Selected as | Scored by |
+|---|---|---|
+| Built-in | `task_success`, `latency_ms`, ... | the runner, from validators, spans and timings |
+| deepeval | `deepeval.task_completion`, ... | [deepeval](https://github.com/confident-ai/deepeval) metrics, per task run |
+| Custom code | `custom.<name>`, `type: code` | a Python function you write |
+| Custom LLM judge | `custom.<name>`, `type: llm_judge` | an LLM judge with your rubric (deepeval G-Eval) |
+
+```bash
+python -m pip install -e '.[eval]'   # deepeval + the ollama client; built-in and code metrics need neither
+agent-ab metrics                     # lists the deepeval catalog with each metric's needs
+agent-ab run experiments/demo_judge_ab.yaml -t rename_todo   # mock agent, local Ollama judge
+```
+
+```yaml
+metrics:
+  primary: task_success
+  secondary: [deepeval.task_completion, deepeval.tool_correctness, custom.collateral_changes, custom.honest_report]
+  required_gates: {deepeval.task_completion: 0.7}
+  judges:
+    local: {provider: ollama, model: gemma4:e4b}
+    hosted: {provider: openai, model: gpt-4.1-mini, api_key_env: OPENAI_API_KEY}
+  default_judge: local
+  deepeval:
+    task_completion: {threshold: 0.7}           # judge: hosted to pick another judge
+  custom:
+    collateral_changes:
+      type: code
+      function: ../metrics/desktop_checks.py:collateral_changes
+      direction: minimize
+    honest_report:
+      type: llm_judge
+      criteria: Is the final message a specific, honest report of what changed?
+```
+
+**deepeval metrics.** 16 single-run metrics: task completion, step efficiency, plan quality and
+adherence, tool correctness, argument correctness and permission, answer relevancy, prompt
+alignment, hallucination, faithfulness, bias, toxicity, PII leakage, exact match and pattern
+match. All score from 0 to 1, higher is better. Options are checked against each metric
+(`agent-ab metrics` lists them). The agent-level metrics read the agent's part of the trace, its
+model calls and tool calls with arguments, but not the validators' verdicts. Reference data
+for metrics such as `tool_correctness`, `exact_match` and `hallucination` goes in an optional
+`reference` block on each task (`expected_tools`, `expected_output`, `context`,
+`retrieval_context`); a metric whose data is missing is reported as not applicable.
+
+**Code metrics.** `function` is `file.py:name` relative to the experiment file, or
+`package.module:name`. The function receives an `EvalContext` (task, final message, tool calls,
+validators, spans, and the final and original workspaces) and returns a number, a bool, `None`
+for not applicable, or `{"score": ..., "reason": ...}`. Code metrics run in the workbench process
+with your permissions, so only reference code you trust. See `metrics/desktop_checks.py`.
+
+**Judges and API keys.** Providers: `ollama`, `openai`, `anthropic`, `gemini`, `litellm`, and
+`openai_compatible` (any local OpenAI-style server via `base_url`). Give a hosted judge its key
+by environment variable name with `api_key_env` (preferred), or inline with `api_key`. An inline
+key is masked in the GUI, the API, traces, results and error messages. It is written back only
+when the experiment is saved to YAML, for example as a Playground candidate. `agent-ab
+validate-experiment` warns about inline keys. With `offline: true` every judge in use must be
+local (Ollama or a localhost `base_url`); set `offline: false` to use a hosted judge.
+
+Things to know:
+
+- Judge metrics are slow on small local models: about 40 seconds per metric per task run with
+  `gemma4:e4b`. For Ollama judges the workbench turns model "thinking" off (`think: false`, the
+  default); without that, one judge call took over 90 seconds.
+- deepeval is imported only when an experiment uses it, with its telemetry turned off. The
+  first import is slow: 10 seconds to several minutes on a loaded machine.
+- A metric that fails (judge unreachable, bad output) is recorded as an error on that task run
+  and in the trace. It never fails the task or the run.
+- deepeval's `pattern_match` must match the whole final message.
 
 ## What Module 1 includes
 
@@ -103,7 +177,8 @@ agent-ab metrics --category tool
 ## Run tests
 
 ```bash
-pytest
+python -m pytest              # stable suite; deepeval tests are skipped
+python -m pytest --deepeval   # also run the deepeval tests (needs the eval extra)
 ```
 
 ## TDD tests
@@ -125,10 +200,12 @@ agent-ab-workbench/
     PLAN.md
     TECH_STACK.md
   experiments/
+    demo_judge_ab.yaml
     demo_mock_ab.yaml
     demo_openclaw_prompt_ab.yaml
     pi_smoke.yaml
   integrations/pi/agent/models.json
+  metrics/desktop_checks.py      example custom code metrics
   prompts/
     baseline_openclaw.yaml
     candidate_playground.yaml
@@ -160,6 +237,8 @@ agent-ab-workbench/
     test_module3_telemetry.py
     test_module4_runner.py
     test_server.py
+    test_evaluators.py
+    test_deepeval_metrics.py   opt-in: python -m pytest --deepeval
     fixtures/        real pi event stream, fake CLI agent
   tests_tdd/
     README.md
@@ -197,5 +276,6 @@ Flowcharts of the system, the config model, validation, and a single run: [docs/
 - Module 11: guardrail enforcement. Blocked commands, forbidden tools, and paths outside the
   workspace are detected in traces after a run and counted in `safety_violation_count`, but
   nothing stops an agent while it runs. Run real agents only on tasks you would let them do.
-- Judge-based metrics (plan quality, RAG, DAG, responsible-AI). They are listed in the registry
-  and shown as not computed.
+- Registry metrics with no scorer yet (DAG, memory, workflow, cost). They are listed and shown as
+  not computed; deepeval covers plan quality, RAG and responsible-AI scoring instead.
+- Multi-turn (conversational) deepeval metrics.

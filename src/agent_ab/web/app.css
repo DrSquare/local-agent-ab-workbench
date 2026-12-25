@@ -17,6 +17,7 @@
   --error: #ff8a8a;
   --warn: #ffd27a;
   --violet: #c3b1ff;
+  --pink: #f5b8e0;
   --ok-bg: #12291d;
   --error-bg: #331618;
   --warn-bg: #30270f;
@@ -142,6 +143,7 @@ input[type="checkbox"] { accent-color: var(--accent); width: 15px; height: 15px;
 .k-tool_call, .k-shell_action, .k-desktop_action { color: var(--accent); }
 .k-validator { color: var(--ok); }
 .k-scoring { color: var(--text-strong); }
+.k-evaluator { color: var(--pink); }
 .k-other { color: #c9ced6; }
 
 /* --- tables ---------------------------------------------------------------------- */

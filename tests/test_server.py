@@ -16,7 +16,7 @@ ROOT = Path(__file__).resolve().parents[1]
 
 @pytest.fixture
 def project(tmp_path: Path) -> Path:
-    for name in ("experiments", "prompts", "taskpacks", "integrations"):
+    for name in ("experiments", "prompts", "taskpacks", "integrations", "metrics"):
         shutil.copytree(ROOT / name, tmp_path / name)
     return tmp_path
 

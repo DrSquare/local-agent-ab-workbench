@@ -27,6 +27,7 @@ flowchart LR
         CLIA[generic_cli adapter<br/>+ pi event ingest]:::built
         VEX[validator executor]:::built
         MET[metrics + gates]:::built
+        EVAL[evaluators<br/>deepeval · code · LLM judge]:::built
         OC[Module 10<br/>OpenClaw adapter]:::planned
         SBX[Module 11<br/>guardrail enforcement]:::planned
     end
@@ -52,6 +53,8 @@ flowchart LR
     RUN -.-> OC
     RUN -.-> SBX
     RUN --> VEX --> MET
+    RUN --> EVAL --> MET
+    EVAL -.-> JUDGE([LLM judge:<br/>Ollama or hosted]):::data
     MOCK & CLIA & VEX --> REC --> STORE
     MET --> STORE
     STORE --> API --> GUI
@@ -142,7 +145,8 @@ flowchart TD
     ING --> V
     CL --> V["span validators:<br/>one validator span per check"]:::step
     V --> S[safety scan of tool calls:<br/>blocked tools/commands, outside paths]:::step
-    S --> SC["span scoring: task_success,<br/>pass rate, steps, tokens"]:::step
+    S --> E["span metrics: one evaluator span per<br/>deepeval / custom code / LLM-judge metric"]:::step
+    E --> SC["span scoring: task_success,<br/>pass rate, steps, tokens"]:::step
     SC --> K[keep final workspace + logs<br/>per artifacts settings]:::step
     K --> W[[TraceStore.append:<br/>traces.jsonl + results.jsonl + index rows]]:::out
 ```

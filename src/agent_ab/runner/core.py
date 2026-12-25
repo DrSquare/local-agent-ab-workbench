@@ -16,6 +16,7 @@ from pathlib import Path, PurePosixPath, PureWindowsPath
 from agent_ab.config import validate_experiment_bundle
 from agent_ab.runner.adapters import AdapterContext, AdapterOutcome, get_adapter
 from agent_ab.runner.clock import RunClock
+from agent_ab.runner.evaluators import EvalContext, EvaluatorSuite
 from agent_ab.runner.metrics import summarize
 from agent_ab.runner.validators import run_validator
 from agent_ab.schemas.common import (
@@ -28,6 +29,7 @@ from agent_ab.schemas.prompt_object import PromptMessage, PromptObject
 from agent_ab.schemas.task import TaskCase, TaskPack
 from agent_ab.telemetry.recorder import CapturePolicy, TraceRecorder
 from agent_ab.telemetry.records import (
+    MetricScore,
     RunInfo,
     RunKind,
     RunStatus,
@@ -112,6 +114,9 @@ class ExperimentRunner:
             capture_outputs=tracing.capture_outputs,
             capture_model_messages=tracing.capture_model_messages,
         )
+        # Fast checks only (code metrics load, deepeval installed, API keys present);
+        # deepeval itself is imported on the first evaluation.
+        self.evaluators = EvaluatorSuite.build(experiment.metrics, self.base_dir)
 
     # --- planning -------------------------------------------------------------------
 
@@ -182,6 +187,7 @@ class ExperimentRunner:
         self.store.save_run(info)
         results: list[TaskRunResult] = []
         try:
+            self.evaluators.prepare()
             for index, job in enumerate(jobs, start=1):
                 if cancel.is_set():
                     info.status = RunStatus.CANCELLED
@@ -251,6 +257,7 @@ class ExperimentRunner:
         scratch.mkdir()
         outcome = AdapterOutcome(exit_code=None)
         checks = []
+        metric_scores: dict[str, MetricScore] = {}
         try:
             with recorder.span(f"task_run: {job.task.id}", SpanKind.TASK_RUN) as root:
                 root.attributes.update({"variant": job.variant_id, "repetition": job.repetition})
@@ -340,6 +347,35 @@ class ExperimentRunner:
                 forbidden, violations, notes = self._safety(
                     tool_spans, prompt, tool_policy, workspace
                 )
+                if self.evaluators.active:
+                    with recorder.span("metrics", SpanKind.OTHER) as metrics_span:
+                        ctx = EvalContext(
+                            task=job.task,
+                            variant=job.variant_id,
+                            repetition=job.repetition,
+                            task_success=task_success,
+                            final_output=outcome.final_output,
+                            tool_calls=[
+                                h.detail for h in tool_spans if isinstance(h.detail, ToolCallDetail)
+                            ],
+                            validators=[
+                                ValidatorResult(
+                                    type=c.validator.type,
+                                    path=c.validator.path,
+                                    outcome=c.outcome,
+                                    detail=c.detail or None,
+                                )
+                                for c in checks
+                            ],
+                            spans=[h.to_span() for h in recorder.handles if h.end_time is not None],
+                            workspace=workspace,
+                            fixture=self.taskpack_dir / job.task.workspace.fixture,
+                        )
+                        metric_scores = self.evaluators.evaluate(
+                            ctx, recorder, metrics_span, cancel
+                        )
+                        if any(score.error for score in metric_scores.values()):
+                            metrics_span.fail("one or more metrics could not be computed")
                 input_tokens = [getattr(h.detail, "input_tokens", None) for h in llm_spans]
                 output_tokens = [getattr(h.detail, "output_tokens", None) for h in llm_spans]
                 with recorder.span("scoring", SpanKind.SCORING) as scoring:
@@ -416,6 +452,7 @@ class ExperimentRunner:
             model=model.name,
             prompt_object=f"{prompt.id}@v{prompt.version}",
             final_output=self.policy.preview(outcome.final_output),
+            metric_scores=metric_scores,
         )
         return trace, result
 
