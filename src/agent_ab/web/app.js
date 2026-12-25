@@ -172,6 +172,10 @@ async function renderExperiments() {
           h("td", {}, v.runnable ? v.adapter : h("span", { class: "muted", title: "No runner implementation yet" }, `${v.adapter} (not runnable)`)),
           h("td", { class: "mono" }, v.prompt_object),
           h("td", { class: "mono" }, v.model)))))),
+      exp.evaluators && exp.evaluators.length ? h("div", { class: "row", style: { flexWrap: "wrap", gap: "6px" } },
+        h("span", { class: "muted small" }, "Evaluators:"),
+        exp.evaluators.map((e) => h("span", { class: "badge neutral", title: e.judge ? `judge ${e.judge}${e.judge_local ? " (local)" : " (remote service)"}` : "no judge needed" },
+          e.name, e.judge ? ` · ${e.judge}${e.judge_local ? "" : " ↗"}` : ""))) : null,
       h("div", { class: "muted small" }, `TaskPack ${exp.taskpack.id}: ${exp.taskpack.tasks.length} task(s) · ${exp.repetitions} repetition(s) · primary metric ${exp.primary_metric} · ${total} task runs per full run`),
       h("div", { class: "row" },
         h("button", { class: "primary", disabled: !runnable.length, title: runnable.length ? null : "No variant has a runnable adapter", onclick: () => { form.hidden = !form.hidden; } }, "Run…"),
@@ -297,11 +301,13 @@ function summaryCard(summary, specs, variants) {
   const compare = shown.includes(base) && shown.includes(cand);
   const names = Object.keys(summary.variants[shown[0]] ? summary.variants[shown[0]].metrics : {});
   const rows = names.map((name) => {
-    const spec = specs[name] || {};
+    const stored = (summary.variants[shown[0]] && summary.variants[shown[0]].metrics[name]) || {};
+    const spec = specs[name] || { direction: stored.direction, unit: stored.unit };
     const f = metricFormat(name, spec.unit);
     const cells = shown.map((v) => {
       const m = summary.variants[v] && summary.variants[v].metrics[name];
-      return h("td", { class: "num", title: m && m.value === null ? "Not computed for this run" : `n=${m ? m.n : 0}` }, m ? f(m.value) : "—");
+      const title = m && m.value === null ? (m.errors ? `Evaluator failed on ${m.errors} task run(s); see the trace` : "Not computed for this run") : `n=${m ? m.n : 0}${m && m.errors ? `, ${m.errors} error(s)` : ""}`;
+      return h("td", { class: "num", title }, m ? f(m.value) : "—", m && m.errors ? h("span", { class: "worse small" }, " !") : null);
     });
     let delta = null;
     if (compare) {
@@ -389,7 +395,7 @@ function resultsCard(results, variants, filters, getSort, setSort, redraw) {
 
 // --- trace viewer -------------------------------------------------------------------
 
-const KIND_LABEL = { task_run: "task", setup_workspace: "setup", agent_session: "agent", llm_call: "llm", tool_call: "tool", shell_action: "shell", desktop_action: "desktop", validator: "check", scoring: "score", other: "group" };
+const KIND_LABEL = { task_run: "task", setup_workspace: "setup", agent_session: "agent", llm_call: "llm", tool_call: "tool", shell_action: "shell", desktop_action: "desktop", validator: "check", scoring: "score", evaluator: "metric", other: "group" };
 
 function buildTree(spans) {
   const byParent = new Map();
@@ -501,11 +507,30 @@ async function renderTrace(traceId) {
       stat("Tokens", result.input_tokens === null ? "—" : `${result.input_tokens} in / ${result.output_tokens ?? 0} out`),
       stat("Safety", result.safety_violations ? `${result.safety_violations} issue(s)` : "none detected")),
     result.error ? h("div", { class: "card", style: { marginTop: "16px" } }, h("h2", {}, "Agent error"), h("pre", { class: "block" }, result.error)) : null,
+    metricScoresCard(result.metric_scores || {}),
     result.safety_notes && result.safety_notes.length ? h("div", { class: "card", style: { marginTop: "16px" } }, h("h2", {}, "Safety findings (detected, not enforced)"), h("ul", {}, result.safety_notes.map((n) => h("li", {}, n)))) : null,
     h("div", { class: "row", style: { margin: "16px 0 10px" } }, h("span", { class: "muted small" }, "Show:"), chips, errChip, modeChip),
     h("div", { class: "trace-layout" }, listBox, detailBox));
   drawList();
   drawDetail();
+}
+
+function metricScoresCard(scores) {
+  const names = Object.keys(scores);
+  if (!names.length) return null;
+  return h("div", { class: "card", style: { marginTop: "16px" } },
+    h("h2", {}, "Metric scores"),
+    h("div", { class: "table-wrap" }, h("table", {},
+      h("thead", {}, h("tr", {}, h("th", {}, "Metric"), h("th", { class: "num" }, "Score"), h("th", {}, "Outcome"), h("th", {}, "Reason"))),
+      h("tbody", {}, names.map((name) => {
+        const m = scores[name];
+        const outcome = m.error ? badge("error", "error") : m.skipped ? badge("skipped", "neutral") : m.passed === null || m.passed === undefined ? badge("scored", "info") : successBadge(m.passed);
+        return h("tr", {},
+          h("td", { class: "mono" }, name),
+          h("td", { class: "num" }, m.value === null || m.value === undefined ? "—" : fmt.num(m.value, 3)),
+          h("td", {}, outcome),
+          h("td", { class: "muted small" }, m.error || m.skipped || m.reason || ""));
+      })))));
 }
 
 function stat(label, value) { return h("div", { class: "stat" }, h("div", { class: "label" }, label), h("div", { class: "value" }, value)); }
@@ -554,6 +579,18 @@ function spanDetail(s, t0, trace) {
   } else if (d.type === "scoring") {
     out.push(section("Score", h("dl", { class: "kv" }, h("dt", {}, "Task success"), h("dd", {}, successBadge(d.task_success)),
       Object.entries(d.metrics).map(([k, v]) => [h("dt", {}, k), h("dd", {}, v === null ? "—" : String(typeof v === "number" ? fmt.num(v, 3) : v))]))));
+  } else if (d.type === "evaluator") {
+    const outcome = d.error ? badge("error", "error") : d.skipped ? badge("skipped", "neutral") : d.passed === null || d.passed === undefined ? badge("scored", "info") : successBadge(d.passed);
+    out.push(section("Metric", h("dl", { class: "kv" },
+      h("dt", {}, "Metric"), h("dd", { class: "mono" }, d.metric),
+      h("dt", {}, "Engine"), h("dd", {}, d.engine === "llm_judge" ? "custom LLM judge (G-Eval)" : d.engine === "code" ? "custom code" : "deepeval"),
+      h("dt", {}, "Judge"), h("dd", { class: "mono" }, d.judge || "none"),
+      h("dt", {}, "Score"), h("dd", {}, d.score === null || d.score === undefined ? "—" : fmt.num(d.score, 3)),
+      h("dt", {}, "Threshold"), h("dd", {}, d.threshold === null || d.threshold === undefined ? "—" : String(d.threshold)),
+      h("dt", {}, "Outcome"), h("dd", {}, outcome))));
+    if (d.skipped) out.push(section("Not applicable", jsonBlock(d.skipped)));
+    if (d.error) out.push(section("Error", jsonBlock(d.error)));
+    if (d.reason) out.push(section("Reason", jsonBlock(d.reason)));
   } else if (d.type) {
     out.push(section("Detail", jsonBlock(d)));
   }
@@ -837,11 +874,12 @@ async function renderMetrics() {
     const q = filter.value.toLowerCase();
     body.replaceChildren(...list.filter((m) => !q || m.name.includes(q) || m.category.includes(q) || (m.description || "").toLowerCase().includes(q)).map((m) => h("tr", {},
       h("td", { class: "mono" }, m.name), h("td", {}, m.category), h("td", {}, m.direction), h("td", {}, m.unit || "—"),
-      h("td", {}, m.computed ? badge("computed", "ok") : badge("not yet", "neutral")), h("td", { class: "muted" }, m.description))));
+      h("td", {}, m.source === "deepeval" ? (m.computed ? badge(m.needs_judge ? "needs judge" : "no judge", m.needs_judge ? "info" : "ok") : badge("install eval extra", "neutral")) : m.computed ? badge("computed", "ok") : badge("not yet", "neutral")),
+      h("td", { class: "muted" }, m.description))));
   };
   filter.addEventListener("input", draw);
   draw();
-  fill(app, pageHead("Metrics", "AgentEval-inspired registry. 'Computed' metrics are derived by the runner from validators, spans, and timings.", filter),
+  fill(app, pageHead("Metrics", "Built-in metrics are derived by the runner from validators, spans, and timings. deepeval.* metrics are off-the-shelf; select them in an experiment's metrics, and define custom.* metrics there as Python code or an LLM-judge rubric.", filter),
     h("div", { class: "table-wrap", style: { maxHeight: "none" } }, h("table", {}, h("thead", {}, h("tr", {}, h("th", {}, "Name"), h("th", {}, "Category"), h("th", {}, "Goal"), h("th", {}, "Unit"), h("th", {}, "Runner"), h("th", {}, "Description"))), body)));
 }
 

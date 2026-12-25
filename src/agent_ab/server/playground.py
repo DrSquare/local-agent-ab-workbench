@@ -154,7 +154,7 @@ def save_candidate(
             mode="json", by_alias=True
         )
 
-    exp_data = experiment.model_dump(mode="json", by_alias=True)
+    exp_data = experiment.to_yaml_dict()
     exp_data["name"] = f"{experiment.name}__{request.new_variant}"
     exp_data["agents"][request.new_variant] = variant_data
     exp_data["baseline"]["candidate_variant"] = request.new_variant

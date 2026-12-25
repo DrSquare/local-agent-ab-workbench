@@ -13,6 +13,10 @@ Build a local offline A/B testing and debugging workbench for desktop AI agents.
 - Module 3: `agent_ab.telemetry` — trace/span schema, recorder, JSONL + SQLite trace store.
 - Module 4: `agent_ab.runner` — runner core, `mock` and `generic_cli` adapters, validator
   executor, metrics and gates. This is the only package that executes agents.
+- Evaluators: `agent_ab.schemas.evaluators` (judges, deepeval catalog, custom metric configs;
+  pure data) and `agent_ab.runner.evaluators` (runs deepeval, code, and LLM-judge metrics).
+  deepeval is optional (`.[eval]`), imported lazily, and never allowed to pick a default model.
+  API keys stay out of traces, results, and API responses.
 - Modules 5-6: `agent_ab.server` — FastAPI app (127.0.0.1 only), background runs, Playground.
 - Modules 7-9: `agent_ab/web` — dependency-free HTML/CSS/JS GUI.
 
@@ -33,7 +37,7 @@ Treat all agent output as untrusted: the GUI inserts it as text, never as HTML.
 
 ```bash
 python -m pip install -e '.[dev]'
-pytest
+python -m pytest              # add --deepeval to run the deepeval tests
 agent-ab validate-experiment experiments/demo_openclaw_prompt_ab.yaml
 agent-ab validate-taskpack taskpacks/desktop_basics/tasks.yaml
 agent-ab metrics

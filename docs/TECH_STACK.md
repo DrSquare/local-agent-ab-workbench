@@ -138,6 +138,14 @@ If the UI outgrows this, the React + Vite plan below still applies; the JSON API
 
 Backend additions: FastAPI and uvicorn as the optional `gui` extra (`pip install -e '.[gui]'`).
 
+## Evaluation metrics
+
+deepeval (with the `ollama` client) is the optional `eval` extra (`pip install -e '.[eval]'`).
+It supplies the `deepeval.*` metrics and the G-Eval judge behind custom `llm_judge` metrics.
+It is imported only when an experiment selects one of those metrics, with
+`DEEPEVAL_TELEMETRY_OPT_OUT=1`, and every metric gets an explicit model so deepeval never falls
+back to a hosted default. Built-in and custom code metrics have no extra dependencies.
+
 ## Deferred Frontend Stack
 
 These choices are for the UI phase, not the schema modules.

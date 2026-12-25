@@ -13,7 +13,9 @@ from pydantic import Field
 
 from agent_ab.config import ConfigLoadError, validate_experiment_bundle
 from agent_ab.runner import COMPUTED_METRICS
+from agent_ab.runner.evaluators import deepeval_installed
 from agent_ab.schemas.common import StrictBaseModel
+from agent_ab.schemas.evaluators import DEEPEVAL_CATALOG
 from agent_ab.schemas.metrics import AGENTEVAL_METRIC_REGISTRY, metric_names
 from agent_ab.server.playground import (
     PlaygroundRunRequest,
@@ -108,8 +110,33 @@ def _experiment_card(wb: Workbench, experiment_id: str) -> dict[str, Any]:
         },
         "repetitions": experiment.repetitions,
         "primary_metric": experiment.metrics.primary,
+        "evaluators": _evaluators(experiment),
         "tags": experiment.tags,
     }
+
+
+def _evaluators(experiment: Any) -> list[dict[str, Any]]:
+    """deepeval and custom metrics an experiment selected, with their judge (never its key)."""
+
+    selection = experiment.metrics
+    out = []
+    for name in selection.selected:
+        if not name.startswith(("deepeval.", "custom.")):
+            continue
+        spec = selection.spec(name)
+        judge_name = selection.judge_name_for(name)
+        judge = selection.judges.get(judge_name) if judge_name else None
+        engine = "deepeval" if name.startswith("deepeval.") else spec.metadata.get("type")
+        out.append(
+            {
+                "name": name,
+                "engine": engine,
+                "direction": spec.direction,
+                "judge": judge.label if judge else None,
+                "judge_local": judge.is_local if judge else None,
+            }
+        )
+    return out
 
 
 def create_app(project_root: str | Path = ".", runs_dir: str | Path | None = None) -> FastAPI:
@@ -137,10 +164,22 @@ def create_app(project_root: str | Path = ".", runs_dir: str | Path | None = Non
 
     @app.get("/api/metrics")
     def metrics() -> list[dict[str, Any]]:
-        return [
+        builtin = [
             {**_dump(AGENTEVAL_METRIC_REGISTRY[name]), "computed": name in COMPUTED_METRICS}
             for name in metric_names()
         ]
+        installed = deepeval_installed()
+        catalog = [
+            {
+                **_dump(spec.definition()),
+                "computed": installed,
+                "needs_judge": spec.needs_judge,
+                "fields": list(spec.fields),
+                "options": dict(spec.options),
+            }
+            for spec in DEEPEVAL_CATALOG.values()
+        ]
+        return builtin + catalog
 
     # --- experiments ----------------------------------------------------------------
 

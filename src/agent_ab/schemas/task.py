@@ -131,6 +131,30 @@ class TaskValidator(StrictBaseModel):
         return self
 
 
+class TaskReference(StrictBaseModel):
+    """Reference data for output metrics (deepeval and custom). Not used by validators."""
+
+    expected_output: str | None = Field(
+        default=None, description="Ideal final message, for exact_match and llm judges."
+    )
+    expected_tools: list[str] = Field(
+        default_factory=list, description="Tool names the agent should call, for tool_correctness."
+    )
+    context: list[str] = Field(
+        default_factory=list, description="Ground-truth facts, for hallucination."
+    )
+    retrieval_context: list[str] = Field(
+        default_factory=list, description="Documents the agent was given, for faithfulness."
+    )
+
+    @field_validator("expected_tools", "context", "retrieval_context")
+    @classmethod
+    def entries_not_blank(cls, value: list[str]) -> list[str]:
+        if any(not item.strip() for item in value):
+            raise ValueError("reference lists must not contain blank entries")
+        return value
+
+
 class TaskCase(IdentifierMixin):
     """One deterministic task query and its declarative validation contract."""
 
@@ -138,6 +162,7 @@ class TaskCase(IdentifierMixin):
     query: str = Field(..., min_length=1)
     workspace: TaskWorkspace
     validators: list[TaskValidator] = Field(min_length=1)
+    reference: TaskReference | None = None
     tags: list[str] = Field(default_factory=list)
     metadata: dict[str, Any] = Field(default_factory=dict)
 

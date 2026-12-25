@@ -47,6 +47,16 @@ class ValidatorResult(StrictBaseModel):
     detail: str | None = None
 
 
+class MetricScore(StrictBaseModel):
+    """Score of one evaluator metric on one task run. ``value`` is None when not computed."""
+
+    value: float | None = None
+    passed: bool | None = None
+    reason: str | None = None
+    skipped: str | None = None
+    error: str | None = None
+
+
 class TaskRunResult(StrictBaseModel):
     """Outcome of one variant x task x repetition. ``trace_id`` links to its Trace."""
 
@@ -74,12 +84,19 @@ class TaskRunResult(StrictBaseModel):
     model: str | None = None
     prompt_object: str | None = None
     final_output: str | None = None
+    metric_scores: dict[str, MetricScore] = Field(
+        default_factory=dict, description="deepeval.* and custom.* scores, by metric name"
+    )
 
 
 class MetricValue(StrictBaseModel):
     name: str
     value: float | None
     n: int = Field(default=0, ge=0)
+    direction: str | None = None
+    unit: str | None = None
+    source: str | None = None
+    errors: int = Field(default=0, ge=0, description="task runs where the evaluator failed")
 
 
 class GateResult(StrictBaseModel):

@@ -185,7 +185,22 @@ class ExperimentConfig(StrictBaseModel):
 
         if self.offline and self.limits.allow_network:
             raise ValueError("offline=true requires limits.allow_network=false")
+        remote = [
+            f"{name} ({judge.label})"
+            for name, judge in self.metrics.used_judges().items()
+            if not judge.is_local
+        ]
+        if self.offline and remote:
+            raise ValueError(
+                f"offline=true allows only local judges, but these call a remote service: {remote}. "
+                "Use an ollama or localhost judge, or set offline: false."
+            )
         return self
+
+    def to_yaml_dict(self) -> dict[str, Any]:
+        """Plain data for writing this experiment back to YAML, inline API keys included."""
+
+        return self.model_dump(mode="json", by_alias=True, context={"reveal_secrets": True})
 
     def variant_labels(self) -> dict[str, str]:
         return {variant_id: variant.label for variant_id, variant in self.agents.items()}
@@ -216,7 +231,7 @@ class ExperimentConfig(StrictBaseModel):
         output_path.parent.mkdir(parents=True, exist_ok=True)
         output_path.write_text(
             yaml.safe_dump(
-                self.model_dump(mode="json", by_alias=True),
+                self.to_yaml_dict(),
                 sort_keys=False,
                 allow_unicode=True,
             ),

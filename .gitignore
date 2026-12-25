@@ -22,3 +22,6 @@ integrations/pi/agent/sessions/
 
 # Task fixtures may contain folders named build/ on purpose
 !taskpacks/**/workspaces/**/build/
+
+# deepeval cache and settings (can hold a Confident AI key)
+.deepeval/

@@ -152,8 +152,14 @@ def test_unknown_metric_fails_unless_custom_prefixed() -> None:
     with pytest.raises(ValidationError, match="unknown metric"):
         MetricSelection(primary="made_up_metric")
 
-    selection = MetricSelection(primary="custom.desktop_click_precision")
+    selection = MetricSelection(
+        primary="custom.desktop_click_precision",
+        custom={"desktop_click_precision": {"type": "code", "function": "checks.py:precision"}},
+    )
     assert selection.primary == "custom.desktop_click_precision"
+
+    with pytest.raises(ValidationError, match="not defined under metrics.custom"):
+        MetricSelection(primary="custom.desktop_click_precision")
 
     with pytest.raises(ValidationError, match="unknown metric"):
         MetricSelection(primary="custom.")

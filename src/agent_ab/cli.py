@@ -17,8 +17,9 @@ from agent_ab.config import (
     load_taskpack,
     validate_experiment_bundle,
 )
+from agent_ab.schemas.evaluators import DEEPEVAL_CATALOG
 from agent_ab.schemas.metrics import AGENTEVAL_METRIC_REGISTRY, MetricCategory, metric_names
-from agent_ab.ui import console, data_table, failure, message_block, success
+from agent_ab.ui import console, data_table, err_console, failure, message_block, success
 
 app = typer.Typer(help="Local offline A/B workbench CLI.", rich_markup_mode="rich")
 
@@ -60,7 +61,22 @@ def validate_experiment_command(
         rows.append(
             ("TaskPack", f"{taskpack.id}@v{taskpack.version} ({len(taskpack.tasks)} tasks)")
         )
+    evaluators = [m for m in experiment.metrics.selected if m.startswith(("deepeval.", "custom."))]
+    if evaluators:
+        rows.append(("Evaluators", ", ".join(evaluators)))
+    judges = experiment.metrics.used_judges()
+    if judges:
+        rows.append(("Judges", ", ".join(f"{n}: {j.label}" for n, j in judges.items())))
     success("experiment", experiment.name, rows)
+    for name, judge in experiment.metrics.judges.items():
+        if judge.api_key is not None:
+            err_console.print(
+                Text(
+                    f"warning: judge '{name}' has an inline api_key, stored in plain text in "
+                    f"{path}. Prefer api_key_env and keep the key in an environment variable."
+                ),
+                soft_wrap=True,
+            )
 
 
 @app.command("validate-prompt")
@@ -135,6 +151,24 @@ def metrics_command(
             metric.description,
         )
     console.print(table)
+
+    deepeval_table = data_table(
+        "deepeval metrics (select as deepeval.<name>; needs the eval extra)",
+        ["Name", "Category", "Judge", "Needs", "Options", "Description"],
+        wide="Description",
+    )
+    for spec in DEEPEVAL_CATALOG.values():
+        if category and spec.category != category:
+            continue
+        deepeval_table.add_row(
+            Text(f"deepeval.{spec.name}", style="accent"),
+            str(spec.category.value),
+            "yes" if spec.needs_judge else "no",
+            ", ".join(spec.fields) or "-",
+            ", ".join(spec.options) or "-",
+            spec.description,
+        )
+    console.print(deepeval_table)
 
 
 @app.command("render-prompt")
@@ -213,6 +247,10 @@ def run_command(
         raise typer.Exit(code=1) from exc
 
     console.print(Text(f"Running {runner.experiment.name}: {len(jobs)} task runs"))
+    if any(e.engine != "code" for e in runner.evaluators.evaluators):
+        console.print(
+            Text("Loading deepeval for judge metrics; the first import can take a few minutes.")
+        )
 
     def progress(done: int, total: int, result) -> None:
         mark = "pass" if result.task_success else "FAIL"
@@ -240,13 +278,14 @@ def _print_summary(summary) -> None:
     table = data_table(f"Run summary: {summary.experiment}", ["Metric", *variants], wide=None)
     names = list(summary.variants[variants[0]].metrics) if variants else []
     for name in names:
-        spec = AGENTEVAL_METRIC_REGISTRY.get(name)
+        unit = summary.variants[variants[0]].metrics[name].unit
         cells = []
         for v in variants:
-            value = summary.variants[v].metrics[name].value
+            metric = summary.variants[v].metrics[name]
+            value = metric.value
             if value is None:
-                cells.append("-")
-            elif spec is not None and spec.unit == "ratio":
+                cells.append(f"error x{metric.errors}" if metric.errors else "-")
+            elif unit == "ratio":
                 cells.append(f"{value:.1%}")
             else:
                 cells.append(f"{value:,.2f}")
