@@ -36,7 +36,13 @@ from agent_ab.runner.core import _escapes_workspace
 from agent_ab.runner.sandbox import SandboxError, _untar_into, rewrite_local_endpoint
 from agent_ab.schemas.common import ToolPolicyOverride, ToolSpec
 from agent_ab.schemas.experiment import ExperimentConfig
-from agent_ab.schemas.harness import HarnessProfile, HarnessTools, resolve_tools
+from agent_ab.schemas.harness import (
+    HarnessProfile,
+    HarnessTools,
+    canonical_tool,
+    resolve_tools,
+    trace_name_map,
+)
 from agent_ab.schemas.sandbox import DockerSandbox, KubernetesSandbox
 from agent_ab.telemetry import TraceStore
 from agent_ab.telemetry.recorder import CapturePolicy, TraceRecorder
@@ -403,6 +409,7 @@ def test_hermes_harness_runs_end_to_end(tmp_path: Path, bin_dir: Path) -> None:
     assert (result.input_tokens, result.output_tokens) == (120, 30)
     (tool,) = trace.spans_of_kind(SpanKind.TOOL_CALL)
     assert tool.detail.tool_name == "terminal"
+    assert tool.detail.canonical_name == "shell"  # same name a pi bash call gets
     session = trace.spans_of_kind(SpanKind.AGENT_SESSION)[0]
     assert session.attributes["harness"] == "hermes"
     assert session.attributes["tools_native"] == ["file", "terminal"]
@@ -733,3 +740,88 @@ def test_every_docker_call_uses_the_same_daemon(tmp_path: Path, docker_log: Path
     hosts = Path(f"{docker_log}.hosts").read_text(encoding="utf-8").splitlines()
     assert [c[0] for c in calls] == ["network", "network", "network", "network", "run", "rm"]
     assert set(hosts) == {"tcp://variant:2375"}  # inspect, create, connect, run and rm
+
+
+# --- workbench tool names in traces ------------------------------------------------------
+
+
+def test_trace_names_translate_each_agents_tools_to_workbench_names() -> None:
+    pi = trace_name_map(load_harness("pi", ROOT).tools)
+    assert canonical_tool("bash", pi) == "shell"
+    assert canonical_tool("read", pi) == "read_file"
+    assert canonical_tool("my_custom_tool", pi) == "my_custom_tool"  # unknown: unchanged
+
+    hermes = trace_name_map(load_harness("hermes", ROOT).tools)
+    assert "file" not in hermes  # one toolset for six tools: ambiguous, so not reversed
+    assert canonical_tool("terminal", hermes) == "shell"
+    assert canonical_tool("read_file", hermes) == "read_file"
+    assert canonical_tool("browser_navigate", hermes) == "browser"  # prefix entry
+    assert canonical_tool("web_extract", hermes) == "web_fetch"
+
+    openclaw = trace_name_map(load_harness("openclaw", ROOT).tools)
+    assert canonical_tool("exec", openclaw) == "shell"
+
+    # A variant's tool_map counts too; explicit trace_names win over the reversed map.
+    tools = HarnessTools(map={"shell": "sh"}, trace_names={"sh": "code_execution"})
+    assert trace_name_map(tools, {"browser": "chrome"}) == {
+        "sh": "code_execution",
+        "chrome": "browser",
+    }
+    assert trace_name_map(None) == {}
+    # A profile without a tools section still honours the variant's tool_map.
+    assert trace_name_map(None, {"shell": "bash"}) == {"bash": "shell"}
+    with pytest.raises(ValidationError, match="blank names"):
+        HarnessTools(trace_names={"x": " "})
+
+
+def test_blocking_a_workbench_tool_flags_the_agents_own_name(tmp_path: Path) -> None:
+    """The mock reports 'bash'; blocking 'shell' in the variant must catch it."""
+
+    path = _experiment(
+        tmp_path,
+        {"adapter": "mock", "tool_policy_override": {"block_tools": ["shell"]}},
+        taskpack=str(ROOT / "taskpacks" / "desktop_mock" / "tasks.yaml"),
+    )
+    store = TraceStore(tmp_path / "runs")
+    info, _ = ExperimentRunner(path, store).run(variants=["A"], task_ids=["rename_todo"])
+    result = store.list_results(info.run_id)[0]
+    trace = store.get_trace(result.trace_id)
+    calls = {
+        s.detail.tool_name: s.detail.canonical_name for s in trace.spans_of_kind(SpanKind.TOOL_CALL)
+    }
+    assert calls.get("bash") == "shell"
+    assert result.forbidden_tool_calls >= 1
+    assert "blocked tool used: bash" in result.safety_notes
+
+
+def test_enabling_the_agents_own_name_overrides_a_blocked_workbench_name(
+    tmp_path: Path,
+) -> None:
+    """shell blocked but bash explicitly allowed: the mock's bash call is not forbidden."""
+
+    path = _experiment(
+        tmp_path,
+        {
+            "adapter": "mock",
+            "tool_policy_override": {"block_tools": ["shell"], "allow_tools": ["bash"]},
+        },
+        taskpack=str(ROOT / "taskpacks" / "desktop_mock" / "tasks.yaml"),
+    )
+    store = TraceStore(tmp_path / "runs")
+    info, _ = ExperimentRunner(path, store).run(variants=["A"], task_ids=["rename_todo"])
+    result = store.list_results(info.run_id)[0]
+    assert result.forbidden_tool_calls == 0, result.safety_notes
+
+
+def test_permission_lists_keep_exact_native_names() -> None:
+    from agent_ab.runner.evaluators import _call_name
+    from agent_ab.telemetry.schemas import ToolCallDetail
+
+    click = ToolCallDetail(tool_name="browser_click", canonical_name="browser")
+    navigate = ToolCallDetail(tool_name="browser_navigate", canonical_name="browser")
+    listed = frozenset({"browser_navigate"})
+    # Only the call the list names keeps its own name; the other is scored as "browser".
+    assert _call_name(navigate, listed) == "browser_navigate"
+    assert _call_name(click, listed) == "browser"
+    assert _call_name(click, frozenset()) == "browser"
+    assert _call_name(ToolCallDetail(tool_name="custom"), frozenset()) == "custom"

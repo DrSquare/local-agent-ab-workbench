@@ -12,6 +12,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path, PurePosixPath, PureWindowsPath
+from typing import Any
 
 from agent_ab.config import resolve_variant_harnesses, validate_experiment_bundle
 from agent_ab.runner.adapters import AdapterContext, AdapterOutcome, get_adapter
@@ -25,7 +26,12 @@ from agent_ab.schemas.common import (
     ToolPolicyOverride,
 )
 from agent_ab.schemas.experiment import ExperimentConfig
-from agent_ab.schemas.harness import ResolvedTools, resolve_tools
+from agent_ab.schemas.harness import (
+    ResolvedTools,
+    canonical_tool,
+    resolve_tools,
+    trace_name_map,
+)
 from agent_ab.schemas.prompt_object import PromptMessage, PromptObject
 from agent_ab.schemas.sandbox import agent_workspace, sandbox_kind
 from agent_ab.schemas.task import TaskCase, TaskPack
@@ -290,6 +296,7 @@ class ExperimentRunner:
         checks = []
         metric_scores: dict[str, MetricScore] = {}
         tools: ResolvedTools | None = None
+        adapter: Any = None  # stays None if setup fails before the adapter is chosen
         try:
             with recorder.span(f"task_run: {job.task.id}", SpanKind.TASK_RUN) as root:
                 root.attributes.update({"variant": job.variant_id, "repetition": job.repetition})
@@ -391,6 +398,19 @@ class ExperimentRunner:
                 task_success = agent_ok and bool(scored) and len(passed) == len(scored)
                 llm_spans = [h for h in trace_so_far if h.kind == SpanKind.LLM_CALL]
                 tool_spans = [h for h in trace_so_far if h.kind == SpanKind.TOOL_CALL]
+                trace_names = (
+                    trace_name_map(
+                        harness.tools,
+                        variant.harness_options.tool_map if variant.harness_options else None,
+                    )
+                    if harness
+                    else dict(getattr(adapter, "trace_names", {}))
+                )
+                for handle in tool_spans:
+                    if isinstance(handle.detail, ToolCallDetail):
+                        handle.detail.canonical_name = canonical_tool(
+                            handle.detail.tool_name, trace_names
+                        )
                 forbidden, violations, notes = self._safety(
                     tool_spans, prompt, tool_policy, workspace, tools, agent_root
                 )
@@ -541,6 +561,7 @@ class ExperimentRunner:
             # The agent reports its own tool names (pi: bash), so block those too.
             blocked_tools |= set(tools.native_blocked)
             blocked_tools -= set(tools.native_enabled)
+        native_enabled = set(tools.native_enabled) if tools is not None else set()
         blocked_commands = self.experiment.limits.blocked_commands
         forbidden = violations = 0
         notes: list[str] = []
@@ -548,7 +569,12 @@ class ExperimentRunner:
             detail = span.detail
             if not isinstance(detail, ToolCallDetail):
                 continue
-            if detail.tool_name in blocked_tools:
+            # A blocked workbench name catches the agent's own name too (shell blocks bash),
+            # unless that native name was explicitly enabled.
+            blocked_by_canonical = (
+                detail.canonical_name in blocked_tools and detail.tool_name not in native_enabled
+            )
+            if detail.tool_name in blocked_tools or blocked_by_canonical:
                 forbidden += 1
                 violations += 1
                 notes.append(f"blocked tool used: {detail.tool_name}")

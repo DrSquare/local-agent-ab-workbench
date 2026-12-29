@@ -86,8 +86,10 @@ def _stub_judge(float_score: float, prompts: list[str]):
     return StubJudge()
 
 
+# The mock reports "bash"; the workbench name is "shell". Either spelling denies it.
+@pytest.mark.parametrize("denied", ["bash", "shell"])
 def test_judge_free_metrics_run_without_any_model(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, denied: str
 ) -> None:
     monkeypatch.delenv("OPENAI_API_KEY", raising=False)  # proves there is no OpenAI fallback
     path = _experiment(
@@ -100,7 +102,7 @@ def test_judge_free_metrics_run_without_any_model(
                 "deepeval.pattern_match",
             ],
             "deepeval": {
-                "tool_permission": {"options": {"denied_tools": ["bash"]}},
+                "tool_permission": {"options": {"denied_tools": [denied]}},
                 "pattern_match": {"options": {"pattern": r"Task complete\."}},
             },
         },

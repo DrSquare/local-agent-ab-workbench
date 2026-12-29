@@ -53,6 +53,8 @@ def _files(workspace: Path) -> list[str]:
 
 class MockAdapter:
     name = "mock"
+    # The mock reports pi-style names for two tools; the rest are workbench names already.
+    trace_names = {"bash": "shell", "edit": "edit_file"}
 
     def run(self, ctx: AdapterContext) -> AdapterOutcome:
         meta = ctx.variant.metadata

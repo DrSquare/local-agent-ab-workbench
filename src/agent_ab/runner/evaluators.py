@@ -303,7 +303,17 @@ def _field_missing(ctx: EvalContext, name: str) -> str | None:
     return None
 
 
-def build_test_case(ctx: EvalContext, *, with_trace: bool) -> Any:
+def _call_name(call: ToolCallDetail, keep_native: frozenset[str]) -> str:
+    """The workbench name, unless the metric's options name the agent's own name exactly."""
+
+    if call.tool_name in keep_native:
+        return call.tool_name
+    return call.canonical_name or call.tool_name
+
+
+def build_test_case(
+    ctx: EvalContext, *, with_trace: bool, keep_native: frozenset[str] = frozenset()
+) -> Any:
     de = _deepeval()
     ToolCall = de["ToolCall"]
     ref = ctx.reference
@@ -315,7 +325,9 @@ def build_test_case(ctx: EvalContext, *, with_trace: bool) -> Any:
         retrieval_context=ref.retrieval_context or None,
         tools_called=[
             ToolCall(
-                name=t.tool_name, input_parameters=t.arguments or None, output=t.result_preview
+                name=_call_name(t, keep_native),
+                input_parameters=t.arguments or None,
+                output=t.result_preview,
             )
             for t in ctx.tool_calls
         ],
@@ -429,10 +441,20 @@ class DeepEvalEvaluator(_Evaluator):
             "include_reason": True,
             **self.options,
         }
+        # Tool calls reach deepeval under workbench names (shell, not bash). A tool list in the
+        # options may name either: a call keeps its own name when the list names it exactly,
+        # so browser_navigate stays distinct from browser_click instead of both being browser.
+        listed = frozenset(
+            str(n)
+            for key in ("allowed_tools", "denied_tools")
+            if isinstance(kwargs.get(key), list)
+            for n in kwargs[key]
+        )
         if self.short == "task_completion":
             kwargs.setdefault("task", ctx.task.query)
         metric = cls(**_accepted_kwargs(cls, kwargs))
-        metric.measure(build_test_case(ctx, with_trace=self.spec.uses_trace), _show_indicator=False)
+        case = build_test_case(ctx, with_trace=self.spec.uses_trace, keep_native=listed)
+        metric.measure(case, _show_indicator=False)
         ev.score = _score_from_metric(metric)
         ev.passed = bool(metric.success) if metric.success is not None else None
         ev.reason = metric.reason

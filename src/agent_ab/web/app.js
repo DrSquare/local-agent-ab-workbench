@@ -578,7 +578,7 @@ function spanDetail(s, t0, trace) {
     out.push(section("Output", jsonBlock(d.output_preview || "(none captured)")));
     if (d.parameters && Object.keys(d.parameters).length) out.push(section("Parameters", jsonBlock(d.parameters)));
   } else if (d.type === "tool_call") {
-    out.push(section("Tool", h("dl", { class: "kv" }, h("dt", {}, "Name"), h("dd", {}, d.tool_name), d.tool_call_id ? [h("dt", {}, "Call id"), h("dd", { class: "mono" }, d.tool_call_id)] : null, h("dt", {}, "Error"), h("dd", {}, d.is_error ? "yes" : "no"))));
+    out.push(section("Tool", h("dl", { class: "kv" }, h("dt", {}, "Name"), h("dd", {}, d.tool_name), d.canonical_name && d.canonical_name !== d.tool_name ? [h("dt", {}, "Workbench name"), h("dd", {}, d.canonical_name)] : null, d.tool_call_id ? [h("dt", {}, "Call id"), h("dd", { class: "mono" }, d.tool_call_id)] : null, h("dt", {}, "Error"), h("dd", {}, d.is_error ? "yes" : "no"))));
     out.push(section("Arguments", jsonBlock(d.arguments)));
     out.push(section("Result", jsonBlock(d.result_preview ?? "(none)")));
   } else if (d.type === "validator") {

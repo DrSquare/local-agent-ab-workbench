@@ -19,7 +19,7 @@ tasks:
         path: notes/action-items.txt
         contains: Review inbox items before standup.
     reference:
-      expected_tools: [bash]
+      expected_tools: [shell]
     tags: [filesystem, rename]
     metadata:
       mock_solution:
@@ -61,7 +61,7 @@ tasks:
       - type: file_exists
         path: build/keep.txt
     reference:
-      expected_tools: [bash]
+      expected_tools: [shell]
     tags: [filesystem, delete]
     metadata:
       mock_solution:

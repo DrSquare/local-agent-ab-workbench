@@ -112,6 +112,21 @@ class HarnessTools(StrictBaseModel):
         default=UnmappedTools.ERROR,
         description="What to do with an enabled tool that has no native name.",
     )
+    trace_names: dict[str, str] = Field(
+        default_factory=dict,
+        description="Tool name as it appears in the agent's trace -> workbench name, for when "
+        "the trace names differ from the flag values in map (hermes: --toolsets file, but "
+        "events name read_file). A key ending in * matches a prefix. Entries from map that "
+        "point one workbench name at one native name are added automatically.",
+    )
+
+    @field_validator("trace_names")
+    @classmethod
+    def trace_names_not_blank(cls, value: dict[str, str]) -> dict[str, str]:
+        blank = [k for k, v in value.items() if not k.strip() or not v.strip()]
+        if blank:
+            raise ValueError(f"tools.trace_names has blank names: {blank}")
+        return value
 
     @model_validator(mode="after")
     def deny_needs_args_and_names(self) -> HarnessTools:
@@ -306,3 +321,32 @@ def format_tools(names: tuple[str, ...], harness: HarnessTools | None) -> str:
         return json.dumps(list(names))
     separator = harness.separator if harness is not None else ","
     return separator.join(names)
+
+
+def trace_name_map(
+    harness: HarnessTools | None, tool_map: dict[str, str] | None = None
+) -> dict[str, str]:
+    """Tool name in an agent's trace -> workbench (canonical) name.
+
+    Reverses ``map`` (plus the variant's ``tool_map``) where exactly one workbench name maps
+    to a native name, then applies the profile's explicit ``trace_names``.
+    """
+
+    by_native: dict[str, list[str]] = {}
+    for canonical, native in {**(harness.map if harness else {}), **(tool_map or {})}.items():
+        by_native.setdefault(native, []).append(canonical)
+    names = {native: names[0] for native, names in by_native.items() if len(names) == 1}
+    if harness is not None:
+        names.update(harness.trace_names)
+    return names
+
+
+def canonical_tool(name: str, names: dict[str, str]) -> str:
+    """The workbench name for a tool the agent reported; unknown names stay as they are."""
+
+    if name in names:
+        return names[name]
+    prefixes = [k for k in names if k.endswith("*") and name.startswith(k[:-1])]
+    if prefixes:
+        return names[max(prefixes, key=len)]
+    return name

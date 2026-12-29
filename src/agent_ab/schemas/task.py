@@ -138,7 +138,9 @@ class TaskReference(StrictBaseModel):
         default=None, description="Ideal final message, for exact_match and llm judges."
     )
     expected_tools: list[str] = Field(
-        default_factory=list, description="Tool names the agent should call, for tool_correctness."
+        default_factory=list,
+        description="Workbench tool names the agent should call (shell, write_file, ...), for "
+        "tool_correctness. Agent-specific names are translated through the harness profile.",
     )
     context: list[str] = Field(
         default_factory=list, description="Ground-truth facts, for hallucination."
