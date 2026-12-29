@@ -44,8 +44,71 @@ Runs are stored under `runs/<run-id>/`: `run.json`, `traces.jsonl` (one trace pe
 `results.jsonl`, `summary.json`, and the final workspace of each task run under `workspaces/`.
 `runs/agent_ab.sqlite` is an index over those files and can be rebuilt at any time.
 
-Runnable adapters: `mock` (deterministic, offline) and `generic_cli` (any command-line agent).
-`openclaw_cli`, `openclaw_gateway`, and `local_http` variants validate but do not run yet.
+Runnable adapters: `mock` (deterministic, offline), and `generic_cli` for any command-line agent.
+`openclaw_cli` is `generic_cli` with the OpenClaw harness. `openclaw_gateway` and `local_http`
+variants validate but do not run yet.
+
+## Connect your agent: pi, OpenClaw, Hermes, or your own
+
+Each variant names a **harness profile**: a small YAML file that says how to call the agent,
+pass it the prompt, tell it which tools it may use, and read its output into the trace.
+
+```yaml
+agents:
+  A:
+    label: pi_baseline
+    harness: pi                  # built-in: pi, openclaw, hermes; or harnesses/my_agent.yaml
+    prompt_object: ../prompts/baseline_openclaw.yaml
+    model_override: {provider: ollama, name: "gemma4:e4b"}
+    tool_policy_override: {allow_tools: [shell]}   # adjusts the prompt's tools: list
+```
+
+- **Tools are configured once, in workbench names.** The prompt object's `tools:` list and the
+  variant's `tool_policy_override` set them. Each harness translates them to the agent's own
+  flags: pi gets `--tools ls,read,bash`, Hermes `--toolsets file,terminal`, and OpenClaw a
+  deny list.
+- **An enabled tool the agent has no equivalent for is a validation error.** Fix it with
+  `harness_options.tool_map`, or block the tool.
+- **`agent-ab validate-experiment` prints each variant's tools and exact command line.**
+  `agent-ab harnesses` lists the profiles.
+
+Each profile's `verified:` field says what it was checked against. pi was run end to end
+here. The Hermes and OpenClaw profiles follow their published CLI docs and were tested only
+against stand-in programs, because neither agent was installed. See
+[docs/HARNESSES.md](docs/HARNESSES.md) for the tool rules, placeholders and writing your own
+profile.
+
+## Isolation: Docker and Kubernetes (Azure AKS)
+
+`sandbox:` (per experiment or per variant) runs each task's agent in a fresh Docker container,
+or in its own Kubernetes pod, instead of a local process:
+
+```yaml
+sandbox: {type: docker, image: agent-ab/pi:0.74.2, network: bridge, cpus: 2, memory: 4g}
+# or
+sandbox:
+  type: kubernetes
+  context: agent-eval-aks          # az aks get-credentials ...
+  namespace: agent-eval
+  image: <acr-name>.azurecr.io/agent-pi:0.74.2
+  model_endpoint: http://ollama.agent-eval.svc.cluster.local:11434
+  env_from_secrets: {OPENAI_API_KEY: {secret: llm-keys, key: openai}}
+  # runtime_class_name: kata-vm-isolation      # AKS Pod Sandboxing
+```
+
+- **The workspace comes back.** The workspace is copied into the sandbox, and the final
+  workspace is copied back, so validators, metrics and traces work as they do locally.
+- **The pod is locked down.** The Kubernetes pod has no service account token, no privilege
+  escalation and no Linux capabilities. `deploy/kubernetes/` adds an egress-locked namespace,
+  an in-cluster Ollama, and the minimal RBAC the workbench needs.
+- **Kubernetes needs `offline: false`.** The work runs on a remote cluster.
+- **Examples.** `experiments/pi_docker.yaml` and `experiments/pi_aks.yaml` are complete
+  examples, and `docker/pi/Dockerfile` builds the pi image.
+
+[docs/SANDBOXES.md](docs/SANDBOXES.md) covers networking, secrets, and AKS setup with `az`.
+`docker`, `kubectl` and `az` were not available on the development machine, so both
+sandboxes are tested against stand-in `docker` and `kubectl` programs. Run one task on your
+own host or cluster first.
 
 ## Metrics: built-in, deepeval, and custom
 
@@ -196,15 +259,22 @@ Move durable passing tests into `tests/` when the behavior is implemented.
 
 ```text
 agent-ab-workbench/
+  deploy/kubernetes/   namespace, NetworkPolicy, RBAC, in-cluster Ollama (AKS)
+  docker/pi/Dockerfile pi agent image for the docker and kubernetes sandboxes
   docs/
     PLAN.md
     TECH_STACK.md
+    HARNESSES.md       connecting agents, tool mapping, custom profiles
+    SANDBOXES.md       Docker and Kubernetes (AKS) isolation
   experiments/
+    demo_hermes_ab.yaml
     demo_judge_ab.yaml
     demo_mock_ab.yaml
     demo_openclaw_prompt_ab.yaml
+    pi_aks.yaml
+    pi_docker.yaml
     pi_smoke.yaml
-  integrations/pi/agent/models.json
+  integrations/pi/     pi model config: agent/ (local), agent-container/, agent-aks/
   metrics/desktop_checks.py      example custom code metrics
   prompts/
     baseline_openclaw.yaml
@@ -224,9 +294,12 @@ agent-ab-workbench/
     runner/          Module 4: runner core, adapters, validators, metrics
     server/          Modules 5-6: FastAPI app, background runs, Playground
     web/             Modules 7-9: GUI (index.html, app.css, app.js)
+    harnesses/       built-in harness profiles: pi.yaml, openclaw.yaml, hermes.yaml
     schemas/
       common.py
       experiment.py
+      harness.py       harness profiles and tool resolution
+      sandbox.py       local / docker / kubernetes sandbox config
       metrics.py
       prompt_object.py
       task.py
@@ -239,7 +312,8 @@ agent-ab-workbench/
     test_server.py
     test_evaluators.py
     test_deepeval_metrics.py   opt-in: python -m pytest --deepeval
-    fixtures/        real pi event stream, fake CLI agent
+    test_harness_sandbox.py
+    fixtures/        real pi event stream; stand-in agent, hermes, openclaw, docker, kubectl
   tests_tdd/
     README.md
 ```
@@ -260,11 +334,11 @@ ollama pull gemma4:e4b          # or edit the model in integrations/pi/agent/mod
 agent-ab run experiments/pi_smoke.yaml
 ```
 
-The `generic_cli` adapter substitutes `{model}`, `{provider}`, `{workspace}`,
-`{system_prompt_file}`, and `{user_prompt_file}` in the variant's `command`; without a prompt-file
-placeholder the prompt goes to stdin. With `metadata.trace_ingest: pi_json` and `--mode json`,
-pi's event stream becomes turn, model-call, and tool-call spans. pi reads its provider config from
-`integrations/pi/agent/` (via `PI_CODING_AGENT_DIR`), so your global pi settings are untouched.
+The variants use the built-in `pi` harness. The prompt object's tools become pi's `--tools`
+list, and pi's JSON event stream becomes turn, model-call and tool-call spans. pi reads its
+provider config from `integrations/pi/agent/` through `PI_CODING_AGENT_DIR`, so your global pi
+settings are untouched. A raw `command:` with `{model}`, `{workspace}` and prompt-file
+placeholders still works for agents without a profile; see docs/HARNESSES.md.
 
 ## Architecture
 
@@ -272,7 +346,10 @@ Flowcharts of the system, the config model, validation, and a single run: [docs/
 
 ## Not built yet
 
-- Module 10: an OpenClaw adapter.
+- Module 10: an OpenClaw Gateway adapter. One-shot OpenClaw runs work through the
+  `openclaw` harness (`openclaw agent exec`).
+- Live runs of the Hermes and OpenClaw harnesses and the Docker and Kubernetes sandboxes on
+  real installs. They are tested against stand-ins only.
 - Module 11: guardrail enforcement. Blocked commands, forbidden tools, and paths outside the
   workspace are detected in traces after a run and counted in `safety_violation_count`, but
   nothing stops an agent while it runs. Run real agents only on tasks you would let them do.

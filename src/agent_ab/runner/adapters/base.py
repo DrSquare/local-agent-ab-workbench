@@ -5,11 +5,12 @@ from __future__ import annotations
 import threading
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Protocol
+from typing import Any, Protocol
 
 from agent_ab.runner.clock import RunClock
 from agent_ab.schemas.common import ModelConfig, ToolPolicyOverride
 from agent_ab.schemas.experiment import AgentVariant, RunLimits
+from agent_ab.schemas.harness import HarnessProfile, ResolvedTools
 from agent_ab.schemas.prompt_object import PromptMessage, PromptObject
 from agent_ab.schemas.task import TaskCase
 from agent_ab.telemetry.recorder import SpanHandle, TraceRecorder
@@ -36,6 +37,10 @@ class AdapterContext:
     clock: RunClock
     tool_policy: ToolPolicyOverride | None = None
     cancel: threading.Event = field(default_factory=threading.Event)
+    run_id: str = "run"
+    harness: HarnessProfile | None = None
+    tools: ResolvedTools | None = None
+    sandbox: Any = None
 
 
 @dataclass

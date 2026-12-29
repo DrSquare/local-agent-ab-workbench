@@ -1,0 +1,36 @@
+# OpenClaw, one isolated turn without a Gateway (openclaw agent exec).
+id: openclaw
+description: >-
+  OpenClaw one-shot turn (openclaw agent exec) in the task workspace, with its own empty state
+  directory and one JSON result on stdout.
+docs: https://docs.openclaw.ai/cli/agent
+verified: >-
+  OpenClaw CLI docs, 2026-12-29. Not run here (OpenClaw was not installed). OpenClaw has no
+  system-prompt flag, so the system and user messages go together in --message-file. Its
+  documented way to restrict tools is a deny list; only the shell tool name (exec) is
+  documented, so other blocked tools are not switched off and show up as dropped. Add their
+  OpenClaw names with harness_options.tool_map once you know them.
+command:
+  - openclaw
+  - agent
+  - exec
+  - --message-file
+  - "{prompt_file}"
+  - --cwd
+  - "{workspace}"
+  - --model
+  - "{provider}/{model}"
+  - --state-dir
+  - "{state_dir}"
+  - --json
+  - "{tool_args}"
+  - "{extra_args}"
+tools:
+  mode: deny
+  format: json
+  args: ["--config-override", '{"tools":{"deny":{tools}}}']
+  map:
+    shell: exec
+  native: [exec]
+  unmapped: drop
+output: openclaw_json

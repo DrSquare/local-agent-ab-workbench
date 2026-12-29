@@ -12,6 +12,8 @@ from agent_ab.runner.adapters.mock import MockAdapter
 _ADAPTERS: dict[str, type] = {
     "mock": MockAdapter,
     "generic_cli": GenericCliAdapter,
+    # openclaw_cli is generic_cli with the openclaw harness profile as its default.
+    "openclaw_cli": GenericCliAdapter,
 }
 
 

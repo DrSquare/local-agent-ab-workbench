@@ -1,0 +1,54 @@
+# In-cluster Ollama that agent pods use as their model endpoint:
+#   http://ollama.agent-eval.svc.cluster.local:11434
+#   kubectl apply -f deploy/kubernetes/ollama.yaml
+#   kubectl -n agent-eval exec deploy/ollama -- ollama pull gemma4:e4b
+# For GPU nodes, add a nodeSelector/tolerations for your GPU pool and an
+# nvidia.com/gpu resource limit.
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: ollama-models
+  namespace: agent-eval
+spec:
+  accessModes: [ReadWriteOnce]
+  resources:
+    requests:
+      storage: 50Gi
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: ollama
+  namespace: agent-eval
+spec:
+  replicas: 1
+  selector:
+    matchLabels: {app: ollama}
+  template:
+    metadata:
+      labels: {app: ollama}
+    spec:
+      containers:
+        - name: ollama
+          image: ollama/ollama:latest
+          ports:
+            - containerPort: 11434
+          volumeMounts:
+            - {name: models, mountPath: /root/.ollama}
+          resources:
+            requests: {cpu: "2", memory: 8Gi}
+      volumes:
+        - name: models
+          persistentVolumeClaim:
+            claimName: ollama-models
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: ollama
+  namespace: agent-eval
+spec:
+  selector: {app: ollama}
+  ports:
+    - port: 11434
+      targetPort: 11434

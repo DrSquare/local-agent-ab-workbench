@@ -1,0 +1,50 @@
+# Hermes Agent by Nous Research, one-shot with a stream-json event log.
+id: hermes
+description: >-
+  Hermes Agent one-shot run (hermes chat --oneshot) against an OpenAI-compatible endpoint such
+  as Ollama, with structured JSONL output. User config, AGENTS.md/SOUL.md and memory are
+  ignored, and HERMES_HOME points at a fresh per-run directory.
+docs: https://hermesagent.com/docs/reference/cli-commands
+verified: >-
+  Hermes CLI and environment-variable docs, 2026-12-29. Not run here (Hermes was not
+  installed). Hermes has no system-prompt flag, so the system and user messages go together in
+  --query-file. Tools are toolsets: enabling read_file also enables Hermes's other file tools.
+command:
+  - hermes
+  - chat
+  - --oneshot
+  - --query-file
+  - "{prompt_file}"
+  - --format
+  - stream-json
+  - --provider
+  - custom
+  - --base-url
+  - "{endpoint}/v1"
+  - --model
+  - "{model}"
+  - --ignore-user-config
+  - --ignore-rules
+  - "{tool_args}"
+  - "{extra_args}"
+env:
+  HERMES_HOME: "{state_dir}"
+tools:
+  mode: allow
+  args: ["--toolsets", "{tools}"]
+  map:
+    list_files: file
+    read_file: file
+    write_file: file
+    edit_file: file
+    search_files: file
+    find_files: file
+    shell: terminal
+    web_search: web
+    web_fetch: web
+    browser: browser
+    code_execution: code_execution
+    memory: memory
+  native: [web, search, terminal, file, browser, vision, image_gen, skills, tts, todo, memory,
+           session_search, cronjob, code_execution, delegation, clarify, connections, debugging, safe]
+output: hermes_stream_json

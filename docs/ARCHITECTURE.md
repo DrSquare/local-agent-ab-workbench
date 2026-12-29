@@ -24,11 +24,12 @@ flowchart LR
     subgraph Execution["Module 4: runner"]
         RUN[ExperimentRunner<br/>plan · execute · summarize]:::built
         MOCK[mock adapter]:::built
-        CLIA[generic_cli adapter<br/>+ pi event ingest]:::built
+        CLIA[generic_cli adapter<br/>harness profiles: pi · openclaw · hermes<br/>tool mapping · output ingest]:::built
+        SBXR[sandbox<br/>local · docker · kubernetes]:::built
         VEX[validator executor]:::built
         MET[metrics + gates]:::built
         EVAL[evaluators<br/>deepeval · code · LLM judge]:::built
-        OC[Module 10<br/>OpenClaw adapter]:::planned
+        OC[Module 10<br/>OpenClaw Gateway adapter]:::planned
         SBX[Module 11<br/>guardrail enforcement]:::planned
     end
 
@@ -43,13 +44,14 @@ flowchart LR
     end
 
     CLI[agent-ab CLI<br/>validate-* · run · runs · show-run · serve]:::built
-    PI([pi coding agent<br/>+ local Ollama]):::data
+    PI([agent CLI: pi, OpenClaw, Hermes, …<br/>+ Ollama or hosted model]):::data
+    BOX([local process · Docker container ·<br/>Kubernetes pod on AKS]):::data
 
     EXP & PRM & TP --> SCH --> RUN
     CLI --> SCH
     CLI --> RUN
     RUN --> MOCK & CLIA
-    CLIA --> PI
+    CLIA --> SBXR --> BOX --> PI
     RUN -.-> OC
     RUN -.-> SBX
     RUN --> VEX --> MET
@@ -80,7 +82,9 @@ flowchart TB
     E --> PG[playground · tracing · artifacts]:::part
     E -- taskpack path --> T[TaskPack]:::cfg
 
-    AG --> ADK[adapter + command + env]:::part
+    AG --> ADK["harness (or adapter + command) + env<br/>tool_policy_override · sandbox"]:::part
+    ADK -- harness name or path --> HP[HarnessProfile<br/>command · tools map · output format]:::cfg
+    E --> SBC[sandbox<br/>local · docker · kubernetes]:::part
     AG -- prompt_object path --> P[PromptObject]:::cfg
     P --> MSG["messages with {variables}"]:::part
     P --> MOD[model + parameters]:::part
@@ -138,12 +142,14 @@ flowchart TD
     B --> C["span agent_session:<br/>render messages, pick adapter"]:::step
     C --> M{adapter}
     M -- mock --> MK[scripted ops, seeded RNG,<br/>simulated clock]:::step
-    M -- generic_cli --> CL["run command (no shell), placeholders,<br/>stream stdout, kill tree on timeout/cancel"]:::step
-    CL --> PI([pi --mode json]):::ext
-    PI --> ING[pi events → turn / llm_call / tool_call spans]:::step
+    M -- generic_cli --> TR["resolve tools: prompt tools + variant policy<br/>→ agent's own names (harness map)"]:::step
+    TR --> SB["sandbox: local process, or docker run, or<br/>pod + tar copy-in (span sandbox_setup)"]:::step
+    SB --> CL["run harness command (no shell), placeholders,<br/>stream stdout, kill on timeout/cancel"]:::step
+    CL --> PI([pi · hermes · openclaw · your CLI]):::ext
+    PI --> ING[pi / hermes / openclaw output → llm_call / tool_call spans]:::step
+    ING --> CB[copy workspace back from container or pod]:::step
     MK --> V
-    ING --> V
-    CL --> V["span validators:<br/>one validator span per check"]:::step
+    CB --> V["span validators:<br/>one validator span per check"]:::step
     V --> S[safety scan of tool calls:<br/>blocked tools/commands, outside paths]:::step
     S --> E["span metrics: one evaluator span per<br/>deepeval / custom code / LLM-judge metric"]:::step
     E --> SC["span scoring: task_success,<br/>pass rate, steps, tokens"]:::step

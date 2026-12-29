@@ -20,7 +20,9 @@ from agent_ab.schemas.common import (
     _non_blank_optional,
     _normalized_non_blank_list,
 )
+from agent_ab.schemas.harness import HarnessOptions
 from agent_ab.schemas.metrics import MetricSelection
+from agent_ab.schemas.sandbox import SandboxConfig, sandbox_kind
 from agent_ab.yaml_io import load_yaml_mapping
 
 
@@ -62,14 +64,23 @@ class AgentVariant(StrictBaseModel):
         ...,
         description="Relative or absolute path to a PromptObject YAML file.",
     )
+    harness: str | None = Field(
+        default=None,
+        description="Harness profile: a built-in name (pi, openclaw, hermes) or a path to a "
+        "harness YAML file, relative to the experiment file.",
+    )
+    harness_options: HarnessOptions | None = None
     command: str | None = Field(
         default=None,
-        description="Adapter-specific command, e.g. openclaw run --config ...",
+        description="Full command line for generic_cli, when no harness profile is used.",
     )
     env: dict[str, str] = Field(default_factory=dict)
     working_directory: str | None = None
     model_override: ModelConfig | None = None
     tool_policy_override: ToolPolicyOverride | None = None
+    sandbox: SandboxConfig | None = Field(
+        default=None, description="Overrides the experiment's sandbox for this variant."
+    )
     metadata: dict[str, Any] = Field(default_factory=dict)
 
     @field_validator("label", "prompt_object")
@@ -77,15 +88,29 @@ class AgentVariant(StrictBaseModel):
     def required_strings_not_blank(cls, value: str) -> str:
         return _non_blank(value, "agent variant field")
 
-    @field_validator("command", "working_directory")
+    @field_validator("command", "working_directory", "harness")
     @classmethod
     def optional_strings_not_blank(cls, value: str | None) -> str | None:
         return _non_blank_optional(value, "agent variant field")
 
     @model_validator(mode="after")
-    def command_required_for_cli_adapters(self) -> AgentVariant:
-        if self.adapter in {AdapterKind.OPENCLAW_CLI, AdapterKind.GENERIC_CLI} and not self.command:
-            raise ValueError(f"adapter {self.adapter} requires command")
+    def command_or_harness_for_cli_adapters(self) -> AgentVariant:
+        if self.harness and "adapter" not in self.model_fields_set:
+            self.adapter = AdapterKind.GENERIC_CLI.value
+        if self.adapter == AdapterKind.OPENCLAW_CLI and not (self.harness or self.command):
+            self.harness = "openclaw"
+        cli = {AdapterKind.OPENCLAW_CLI, AdapterKind.GENERIC_CLI}
+        if self.harness and self.command:
+            raise ValueError(
+                "set either harness or command, not both; add flags with "
+                "harness_options.extra_args or copy the harness profile and edit it"
+            )
+        if self.harness and self.adapter not in cli:
+            raise ValueError(f"harness needs a CLI adapter (generic_cli), not {self.adapter}")
+        if self.harness_options and not self.harness:
+            raise ValueError("harness_options needs harness")
+        if self.adapter in cli and not (self.command or self.harness):
+            raise ValueError(f"adapter {self.adapter} requires command or harness")
         return self
 
 
@@ -146,6 +171,10 @@ class ExperimentConfig(StrictBaseModel):
     taskpack: str = Field(..., description="Path to taskpack YAML or taskpack directory.")
     datasets: list[FileRef] = Field(default_factory=list)
     limits: RunLimits = Field(default_factory=RunLimits)
+    sandbox: SandboxConfig | None = Field(
+        default=None,
+        description="Where CLI agents run: local (default), docker, or kubernetes.",
+    )
     metrics: MetricSelection = Field(default_factory=MetricSelection)
     playground: PlaygroundConfig = Field(default_factory=PlaygroundConfig)
     tracing: TracingConfig = Field(default_factory=TracingConfig)
@@ -195,7 +224,19 @@ class ExperimentConfig(StrictBaseModel):
                 f"offline=true allows only local judges, but these call a remote service: {remote}. "
                 "Use an ollama or localhost judge, or set offline: false."
             )
+        clusters = [v for v in self.agents if sandbox_kind(self.sandbox_for(v)) == "kubernetes"]
+        if self.offline and clusters:
+            raise ValueError(
+                f"offline=true runs everything on this machine, but variants {clusters} use a "
+                "kubernetes sandbox. Set offline: false to run agents on a cluster."
+            )
         return self
+
+    def sandbox_for(self, variant_id: str) -> Any:
+        """The sandbox a variant runs in: its own, else the experiment's, else None (local)."""
+
+        variant = self.agents[variant_id]
+        return variant.sandbox if variant.sandbox is not None else self.sandbox
 
     def to_yaml_dict(self) -> dict[str, Any]:
         """Plain data for writing this experiment back to YAML, inline API keys included."""

@@ -1,0 +1,76 @@
+# Namespace, network lockdown and least-privilege access for the workbench's agent pods.
+#   kubectl apply -f deploy/kubernetes/agent-eval.yaml
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: agent-eval
+  labels:
+    pod-security.kubernetes.io/enforce: baseline
+---
+# Agent pods (label app=agent-ab-workbench) accept no connections and may only reach DNS and
+# the in-cluster Ollama service. Needs a network policy engine (AKS: --network-policy
+# azure, calico or cilium).
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: agent-pods-egress
+  namespace: agent-eval
+spec:
+  podSelector:
+    matchLabels:
+      app: agent-ab-workbench
+  policyTypes: [Ingress, Egress]
+  ingress: []
+  egress:
+    - to:
+        - namespaceSelector: {}
+          podSelector:
+            matchLabels:
+              k8s-app: kube-dns
+      ports:
+        - {protocol: UDP, port: 53}
+        - {protocol: TCP, port: 53}
+    - to:
+        - podSelector:
+            matchLabels:
+              app: ollama
+      ports:
+        - {protocol: TCP, port: 11434}
+---
+# Agent pods run with this account and no API token mounted.
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: agent-runner
+  namespace: agent-eval
+automountServiceAccountToken: false
+---
+# What the workbench itself needs (it drives pods with kubectl): bind it to the people or
+# the CI identity that run experiments.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: agent-ab-workbench
+  namespace: agent-eval
+rules:
+  - apiGroups: [""]
+    resources: [pods]
+    verbs: [create, get, list, watch, patch, delete]
+  - apiGroups: [""]
+    resources: [pods/exec]
+    verbs: [create, get]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: agent-ab-workbench
+  namespace: agent-eval
+subjects:
+  # Replace with your Microsoft Entra ID group object ID (AKS with Entra ID and Kubernetes RBAC).
+  - kind: Group
+    name: "<entra-group-object-id>"
+    apiGroup: rbac.authorization.k8s.io
+roleRef:
+  kind: Role
+  name: agent-ab-workbench
+  apiGroup: rbac.authorization.k8s.io

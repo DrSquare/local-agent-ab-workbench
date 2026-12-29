@@ -17,6 +17,11 @@ Build a local offline A/B testing and debugging workbench for desktop AI agents.
   pure data) and `agent_ab.runner.evaluators` (runs deepeval, code, and LLM-judge metrics).
   deepeval is optional (`.[eval]`), imported lazily, and never allowed to pick a default model.
   API keys stay out of traces, results, and API responses.
+- Harnesses and sandboxes: `agent_ab.schemas.harness` and `agent_ab/harnesses/*.yaml` (how
+  to drive pi, OpenClaw, Hermes; tool-name mapping; pure data),
+  `agent_ab.schemas.sandbox` (local, docker, kubernetes config), and
+  `agent_ab.runner.sandbox` (runs the agent process in a container or pod and copies the
+  workspace back). New agents should get a harness profile, not a new adapter.
 - Modules 5-6: `agent_ab.server` — FastAPI app (127.0.0.1 only), background runs, Playground.
 - Modules 7-9: `agent_ab/web` — dependency-free HTML/CSS/JS GUI.
 
@@ -41,6 +46,7 @@ python -m pytest              # add --deepeval to run the deepeval tests
 agent-ab validate-experiment experiments/demo_openclaw_prompt_ab.yaml
 agent-ab validate-taskpack taskpacks/desktop_basics/tasks.yaml
 agent-ab metrics
+agent-ab harnesses
 agent-ab run experiments/demo_mock_ab.yaml
 agent-ab serve
 ```

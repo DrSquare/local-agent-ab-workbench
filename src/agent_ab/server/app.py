@@ -11,12 +11,17 @@ from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import Field
 
-from agent_ab.config import ConfigLoadError, validate_experiment_bundle
+from agent_ab.config import (
+    ConfigLoadError,
+    resolve_variant_harnesses,
+    validate_experiment_bundle,
+)
 from agent_ab.runner import COMPUTED_METRICS
 from agent_ab.runner.evaluators import deepeval_installed
 from agent_ab.schemas.common import StrictBaseModel
 from agent_ab.schemas.evaluators import DEEPEVAL_CATALOG
 from agent_ab.schemas.metrics import AGENTEVAL_METRIC_REGISTRY, metric_names
+from agent_ab.schemas.sandbox import sandbox_kind
 from agent_ab.server.playground import (
     PlaygroundRunRequest,
     PlaygroundView,
@@ -84,17 +89,24 @@ def _experiment_card(wb: Workbench, experiment_id: str) -> dict[str, Any]:
     except ConfigLoadError as exc:
         return {"id": experiment_id, "valid": False, "error": str(exc)}
     variants = []
+    harnesses = resolve_variant_harnesses(experiment, prompts, path.parent)
     for vid, variant in experiment.agents.items():
         prompt = prompts[vid]
         model = variant.model_override or prompt.model
+        profile, tools = harnesses[vid]
+        cli = variant.adapter != "mock"
         variants.append(
             {
                 "id": vid,
                 "label": variant.label,
                 "adapter": variant.adapter,
+                "harness": profile.id if profile else None,
+                "sandbox": sandbox_kind(experiment.sandbox_for(vid)) if cli else None,
+                "tools": list(tools.passed) if cli and tools.configured else None,
+                "tools_mode": tools.mode,
                 "prompt_object": f"{prompt.id}@v{prompt.version}",
                 "model": f"{model.provider}/{model.name}",
-                "runnable": variant.adapter in {"mock", "generic_cli"},
+                "runnable": variant.adapter in {"mock", "generic_cli", "openclaw_cli"},
             }
         )
     return {

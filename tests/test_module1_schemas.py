@@ -203,14 +203,18 @@ def test_cli_adapter_requires_command() -> None:
     payload = {
         "name": "bad_cli_exp",
         "agents": {
-            "A": {"label": "a", "adapter": "openclaw_cli", "prompt_object": "a.yaml"},
+            "A": {"label": "a", "adapter": "generic_cli", "prompt_object": "a.yaml"},
             "B": {"label": "b", "adapter": "mock", "prompt_object": "b.yaml"},
         },
         "taskpack": "tasks.yaml",
     }
 
-    with pytest.raises(ValidationError, match="requires command"):
+    with pytest.raises(ValidationError, match="requires command or harness"):
         ExperimentConfig.model_validate(payload)
+
+    # openclaw_cli without a command uses the built-in openclaw harness profile.
+    payload["agents"]["A"]["adapter"] = "openclaw_cli"
+    assert ExperimentConfig.model_validate(payload).agents["A"].harness == "openclaw"
 
 
 def test_experiment_rejects_invalid_baseline_variants() -> None:

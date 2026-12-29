@@ -1,0 +1,42 @@
+name: hermes_prompt_ab_v1
+description: >-
+  A/B of the baseline and candidate prompt objects with Hermes Agent (Nous Research) on a
+  local Ollama model, through the built-in hermes harness profile. Needs `hermes` on PATH.
+offline: true
+seed: 7
+repetitions: 1
+randomize_order: false
+baseline:
+  primary_variant: A
+  candidate_variant: B
+agents:
+  A:
+    label: hermes_baseline
+    harness: hermes
+    prompt_object: ../prompts/baseline_openclaw.yaml
+    model_override: {provider: ollama, name: "qwen3:8b"}
+    # The prompt enables the file tools (Hermes toolset: file); these tasks also need a shell.
+    tool_policy_override:
+      allow_tools: [shell]
+  B:
+    label: hermes_candidate
+    harness: hermes
+    prompt_object: ../prompts/candidate_playground.yaml
+    model_override: {provider: ollama, name: "qwen3:8b"}
+    tool_policy_override:
+      allow_tools: [shell]
+    harness_options:
+      # The candidate prompt names its browser tool browser_localhost; Hermes calls it browser.
+      tool_map:
+        browser_localhost: browser
+taskpack: ../taskpacks/desktop_basics/tasks.yaml
+limits:
+  max_seconds_per_task: 300
+  max_parallelism: 1
+  allow_network: false
+metrics:
+  primary: task_success
+  secondary: [validator_pass_rate, tool_success, latency_ms, step_count, token_count, safety_violation_count]
+  required_gates:
+    task_success: 0.85
+tags: [hermes, offline]
