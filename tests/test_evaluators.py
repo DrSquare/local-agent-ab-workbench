@@ -474,7 +474,12 @@ def test_metrics_endpoint_lists_the_deepeval_catalog(project: Path) -> None:
 
     from agent_ab.server.app import create_app
 
-    metrics = {m["name"]: m for m in TestClient(create_app(project, token=TOKEN), base_url=BASE, headers=AUTH).get("/api/metrics").json()}
+    metrics = {
+        m["name"]: m
+        for m in TestClient(create_app(project, token=TOKEN), base_url=BASE, headers=AUTH)
+        .get("/api/metrics")
+        .json()
+    }
     assert metrics["task_success"]["source"] == "desktop_agent_ab"
     entry = metrics["deepeval.task_completion"]
     assert entry["source"] == "deepeval" and entry["needs_judge"] is True

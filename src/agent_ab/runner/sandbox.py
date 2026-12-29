@@ -470,8 +470,19 @@ class KubernetesPodSandbox(_ContainerPaths):
         try:
             if self._ran:
                 data = self._kubectl_run(
-                    ["exec", self.name, "-c", "agent", "--", "tar", "-cf", "-", "-C",
-                     AGENT_WORKSPACE, "."],
+                    [
+                        "exec",
+                        self.name,
+                        "-c",
+                        "agent",
+                        "--",
+                        "tar",
+                        "-cf",
+                        "-",
+                        "-C",
+                        AGENT_WORKSPACE,
+                        ".",
+                    ],
                     timeout=300,
                 )
                 for child in self.workspace.iterdir():

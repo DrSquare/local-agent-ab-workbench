@@ -45,7 +45,7 @@ rest = args[1:]
 if rest[0] == "-i":
     rest = rest[1:]
 pod = pod_dir(rest[0])
-cmd = rest[rest.index("--") + 1:]
+cmd = rest[rest.index("--") + 1 :]
 MAPS = {"/workspace": (pod / "workspace").as_posix(), "/agentab": (pod / "agentab").as_posix()}
 
 
@@ -76,6 +76,7 @@ for item in manifest["spec"]["containers"][0]["env"]:
     else:
         ref = item["valueFrom"]["secretKeyRef"]
         env[item["name"]] = f"secret:{ref['name']}/{ref['key']}"
-proc = subprocess.run([host_path(a) for a in cmd[4:]], cwd=pod / "workspace", env=env,
-                      stdin=sys.stdin)
+proc = subprocess.run(
+    [host_path(a) for a in cmd[4:]], cwd=pod / "workspace", env=env, stdin=sys.stdin
+)
 sys.exit(proc.returncode)

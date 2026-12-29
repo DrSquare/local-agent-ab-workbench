@@ -50,9 +50,7 @@ AGENT = f'"{sys.executable}" "{FIXTURES / "fake_agent.py"}"'
 
 
 def _tools(*specs: tuple[str, bool]) -> list[ToolSpec]:
-    return [
-        ToolSpec(name=n, enabled=on, policy="allow" if on else "block") for n, on in specs
-    ]
+    return [ToolSpec(name=n, enabled=on, policy="allow" if on else "block") for n, on in specs]
 
 
 def _shim(directory: Path, name: str, script: Path) -> None:
@@ -81,9 +79,7 @@ def _experiment(tmp_path: Path, variant: dict, **extra) -> Path:
         "name": "harness_test",
         "seed": 1,
         "randomize_order": False,
-        "agents": {
-            v: {"label": v, "prompt_object": PROMPT, **variant} for v in ("A", "B")
-        },
+        "agents": {v: {"label": v, "prompt_object": PROMPT, **variant} for v in ("A", "B")},
         "taskpack": TASKPACK,
         "limits": {"max_seconds_per_task": 60},
         "metrics": {"primary": "task_success", "secondary": ["latency_ms", "token_count"]},
@@ -326,8 +322,13 @@ def test_untar_refuses_paths_outside_the_workspace(tmp_path: Path) -> None:
 
 def _recorder() -> tuple[TraceRecorder, object]:
     recorder = TraceRecorder(
-        run_id="r", experiment="e", variant="A", variant_label="A", task_id="t",
-        repetition=1, policy=CapturePolicy(),
+        run_id="r",
+        experiment="e",
+        variant="A",
+        variant_label="A",
+        task_id="t",
+        repetition=1,
+        policy=CapturePolicy(),
     )
     session = recorder.start_span("agent_session", SpanKind.AGENT_SESSION)
     return recorder, session
@@ -475,7 +476,7 @@ def test_docker_sandbox_runs_agent_in_container(
     assert any(v.endswith(":/workspace") for v in run)
     assert run[run.index("--memory") + 1] == "2g"
     image_at = run.index("agent-ab/pi:test")
-    assert run[image_at + 1:][-1] == "/agentab/user_prompt.md"  # container path, not host
+    assert run[image_at + 1 :][-1] == "/agentab/user_prompt.md"  # container path, not host
     env_keys = {run[i + 1] for i, a in enumerate(run[:image_at]) if a == "-e"}
     assert {"AGENT_CONFIG_DIR", "PLAIN", "FROM_SANDBOX", "AGENT_AB_WORKSPACE"} <= env_keys
     assert not any("=" in k for k in env_keys)  # values never on the docker command line
@@ -541,7 +542,12 @@ def test_kubernetes_pod_manifest_is_locked_down(tmp_path: Path) -> None:
         pod_overrides={"securityContext": {"runAsNonRoot": True}},
     )
     pod = KubernetesPodSandbox(
-        config, tmp_path, tmp_path, run_id="20261229-x", task_id="t", variant_id="A",
+        config,
+        tmp_path,
+        tmp_path,
+        run_id="20261229-x",
+        task_id="t",
+        variant_id="A",
         max_seconds=60,
     ).manifest({"AGENT_AB_WORKSPACE": "/workspace"})
     spec = pod["spec"]
@@ -550,8 +556,10 @@ def test_kubernetes_pod_manifest_is_locked_down(tmp_path: Path) -> None:
     assert spec["restartPolicy"] == "Never" and spec["activeDeadlineSeconds"] > 60
     assert container["securityContext"]["allowPrivilegeEscalation"] is False
     assert container["securityContext"]["capabilities"] == {"drop": ["ALL"]}
-    assert {"name": "OPENAI_API_KEY",
-            "valueFrom": {"secretKeyRef": {"name": "llm-keys", "key": "openai"}}} in container["env"]
+    assert {
+        "name": "OPENAI_API_KEY",
+        "valueFrom": {"secretKeyRef": {"name": "llm-keys", "key": "openai"}},
+    } in container["env"]
     assert spec["imagePullSecrets"] == [{"name": "acr-pull"}]
     assert spec["serviceAccountName"] == "agent-runner"
     assert spec["securityContext"] == {"runAsNonRoot": True}

@@ -199,11 +199,19 @@ def _variant_rows(experiment, prompts, base_dir: Path, notes: list[str]) -> list
         else:
             tool_text = "harness defaults"
         rows.append(
-            (f"Agent {vid}", f"{profile.id if profile else 'command'} · {where} · tools: {tool_text}")
+            (
+                f"Agent {vid}",
+                f"{profile.id if profile else 'command'} · {where} · tools: {tool_text}",
+            )
         )
         argv = preview_command(
-            profile, variant.command, variant.harness_options, tools,
-            model.name, str(model.provider), model.endpoint,
+            profile,
+            variant.command,
+            variant.harness_options,
+            tools,
+            model.name,
+            str(model.provider),
+            model.endpoint,
         )
         rows.append((f"Command {vid}", " ".join(argv)))
         if tools.dropped:
@@ -257,7 +265,9 @@ def harnesses_command(
         profile = load_harness(key, Path.cwd())
         tools = f"{profile.tools.mode}: {', '.join(profile.tools.native)}" if profile.tools else "-"
         table.add_row(
-            Text(profile.id, style="accent"), str(profile.output), tools,
+            Text(profile.id, style="accent"),
+            str(profile.output),
+            tools,
             profile.description or "",
         )
     console.print(table)

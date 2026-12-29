@@ -9,8 +9,21 @@ import re
 import subprocess
 import sys
 
-VALUED = {"--name", "--network", "--pull", "--add-host", "-v", "-w", "--label", "-e", "--cpus",
-          "--memory", "--pids-limit", "--user", "--tmpfs"}
+VALUED = {
+    "--name",
+    "--network",
+    "--pull",
+    "--add-host",
+    "-v",
+    "-w",
+    "--label",
+    "-e",
+    "--cpus",
+    "--memory",
+    "--pids-limit",
+    "--user",
+    "--tmpfs",
+}
 args = sys.argv[1:]
 with open(os.environ["FAKE_DOCKER_LOG"], "a", encoding="utf-8") as log:
     log.write(json.dumps(args) + "\n")
@@ -24,16 +37,17 @@ while args[i].startswith("-"):
         value = args[i + 1]
         if flag == "-v":
             cut = value.rindex(":/")
-            mounts.append((value[cut + 1:].removesuffix(":ro"), value[:cut]))
+            mounts.append((value[cut + 1 :].removesuffix(":ro"), value[:cut]))
         if flag == "-e":
             env_keys.append(value)
         i += 2
     else:
         i += 1
-image, argv = args[i], args[i + 1:]
+image, argv = args[i], args[i + 1 :]
 TARGETS = dict(mounts)
-PATTERN = re.compile("(" + "|".join(re.escape(t) for t in sorted(TARGETS, key=len, reverse=True))
-                     + r")(?=/|$|\s)")
+PATTERN = re.compile(
+    "(" + "|".join(re.escape(t) for t in sorted(TARGETS, key=len, reverse=True)) + r")(?=/|$|\s)"
+)
 
 
 def host_path(arg: str) -> str:

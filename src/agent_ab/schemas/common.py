@@ -74,10 +74,7 @@ def prompt_template_variables(template: str) -> set[str]:
             continue
         root_name = field_name.split(".", 1)[0].split("[", 1)[0]
         if root_name != field_name or not field_name.isidentifier():
-            raise ValueError(
-                "prompt template variables must be simple identifiers: "
-                f"{field_name}"
-            )
+            raise ValueError(f"prompt template variables must be simple identifiers: {field_name}")
         variables.add(field_name)
         if format_spec:
             variables.update(prompt_template_variables(format_spec))
@@ -207,7 +204,9 @@ class GenerationParameters(StrictBaseModel):
 
 
 class ToolSpec(StrictBaseModel):
-    id: str | None = Field(default=None, description="Optional stable tool ID; defaults to name when omitted.")
+    id: str | None = Field(
+        default=None, description="Optional stable tool ID; defaults to name when omitted."
+    )
     name: str = Field(..., min_length=1)
     kind: ToolKind = Field(default=ToolKind.CUSTOM)
     enabled: bool = True
@@ -233,7 +232,9 @@ class ToolSpec(StrictBaseModel):
         if self.id is None:
             self.id = self.name
         if not is_identifier(self.id):
-            raise ValueError("tool id must start with a letter and contain only letters, numbers, dash, dot, or underscore")
+            raise ValueError(
+                "tool id must start with a letter and contain only letters, numbers, dash, dot, or underscore"
+            )
         if self.policy == ToolPolicy.BLOCK and self.enabled:
             raise ValueError("blocked tools must also set enabled=false")
         return self

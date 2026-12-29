@@ -125,8 +125,15 @@ def preview_command(
         "endpoint": default_endpoint(provider, endpoint),
         "tools": format_tools(tools.passed, harness.tools if harness else None) if tools else "",
     }
-    for name in ("workspace", "state_dir", "system_prompt_file", "user_prompt_file",
-                 "prompt_file", "tools_json_file", "task_id"):
+    for name in (
+        "workspace",
+        "state_dir",
+        "system_prompt_file",
+        "user_prompt_file",
+        "prompt_file",
+        "tools_json_file",
+        "task_id",
+    ):
         values[name] = f"<{name}>"
     return [fill(a, values) for a in command_template(harness, command, options, tools)]
 
