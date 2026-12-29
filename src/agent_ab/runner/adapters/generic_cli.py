@@ -171,6 +171,7 @@ class GenericCliAdapter:
             task_id=ctx.task.id,
             variant_id=ctx.variant_id,
             max_seconds=ctx.limits.max_seconds_per_task,
+            offline=ctx.offline,
         )
         ctx.session_span.attributes.update(sandbox.describe())
         if harness is not None:

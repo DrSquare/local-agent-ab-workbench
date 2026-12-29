@@ -94,7 +94,7 @@ profile.
 or in its own Kubernetes pod, instead of a local process:
 
 ```yaml
-sandbox: {type: docker, image: agent-ab/pi:0.74.2, network: bridge, cpus: 2, memory: 4g}
+sandbox: {type: docker, image: agent-ab/pi:0.74.2, model_container: ollama, cpus: 2, memory: 4g}
 # or
 sandbox:
   type: kubernetes
@@ -111,6 +111,10 @@ sandbox:
 - **The pod is locked down.** The Kubernetes pod has no service account token, no privilege
   escalation and no Linux capabilities. `deploy/kubernetes/` adds an egress-locked namespace,
   an in-cluster Ollama, and the minimal RBAC the workbench needs.
+- **Offline Docker runs have no internet.** With `offline: true` the container joins an
+  internal Docker network with no route out, and the model runs in a container on the same
+  network (`model_container:`). `bridge` and `host` are refused. On Linux, bind host services
+  to 127.0.0.1: see docs/SANDBOXES.md.
 - **Kubernetes needs `offline: false`.** The work runs on a remote cluster.
 - **Examples.** `experiments/pi_docker.yaml` and `experiments/pi_aks.yaml` are complete
   examples, and `docker/pi/Dockerfile` builds the pi image.
@@ -284,7 +288,7 @@ agent-ab-workbench/
     pi_aks.yaml
     pi_docker.yaml
     pi_smoke.yaml
-  integrations/pi/     pi model config: agent/ (local), agent-container/, agent-aks/
+  integrations/pi/     pi model config: agent/ (local), agent-offline/, agent-container/, agent-aks/
   metrics/desktop_checks.py      example custom code metrics
   prompts/
     baseline_openclaw.yaml

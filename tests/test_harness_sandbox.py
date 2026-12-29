@@ -447,6 +447,7 @@ def test_docker_sandbox_runs_agent_in_container(
     _shim(bin_dir, "docker", FIXTURES / "fake_docker.py")
     log = tmp_path / "docker.jsonl"
     monkeypatch.setenv("FAKE_DOCKER_LOG", str(log))
+    Path(f"{log}.networks.json").write_text('{"agent-eval": true}', encoding="utf-8")
     config_dir = tmp_path / "agent_config"
     config_dir.mkdir()
     (config_dir / "models.json").write_text("{}", encoding="utf-8")
@@ -469,10 +470,12 @@ def test_docker_sandbox_runs_agent_in_container(
     result, trace, store = _run(path, tmp_path)
 
     assert result.task_success, result.error
-    run = json.loads(log.read_text(encoding="utf-8").splitlines()[0])
+    calls = [json.loads(line) for line in log.read_text(encoding="utf-8").splitlines()]
+    assert calls[0] == ["network", "inspect", "--format", "{{.Internal}}", "agent-eval"]
+    run = next(c for c in calls if c[0] == "run")
     assert run[:3] == ["run", "--rm", "-i"]
     assert run[run.index("--network") + 1] == "agent-eval"
-    assert "host.docker.internal:host-gateway" in run
+    assert "--add-host" not in run  # an internal network has no route to the host
     assert any(v.endswith(":/workspace") for v in run)
     assert run[run.index("--memory") + 1] == "2g"
     image_at = run.index("agent-ab/pi:test")
@@ -577,3 +580,156 @@ def test_missing_sandbox_executable_fails_the_task_not_the_run(
     result, trace, _ = _run(path, tmp_path)
     assert result.task_success is False
     assert "docker executable not found on PATH: definitely-not-docker" in result.error
+
+
+# --- offline docker networking -----------------------------------------------------------
+
+
+def _docker_calls(log: Path) -> list[list[str]]:
+    return [json.loads(line) for line in log.read_text(encoding="utf-8").splitlines()]
+
+
+@pytest.fixture
+def docker_log(tmp_path: Path, bin_dir: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    _shim(bin_dir, "docker", FIXTURES / "fake_docker.py")
+    log = tmp_path / "docker.jsonl"
+    monkeypatch.setenv("FAKE_DOCKER_LOG", str(log))
+    return log
+
+
+ENDPOINT_AGENT = {
+    "adapter": "generic_cli",
+    "command": f"{AGENT} rename --model {{model}} --endpoint {{endpoint}}",
+    "model_override": {"provider": "ollama", "name": "m"},
+}
+
+
+def test_offline_docker_defaults_to_a_managed_internal_network(
+    tmp_path: Path, docker_log: Path
+) -> None:
+    path = _experiment(
+        tmp_path,
+        ENDPOINT_AGENT,
+        sandbox={"type": "docker", "image": "agent", "model_container": "ollama"},
+    )
+    result, trace, _ = _run(path, tmp_path)
+    assert result.task_success, result.error
+
+    calls = _docker_calls(docker_log)
+    assert ["network", "create", "--internal", "--label", "app=agent-ab-workbench",
+            "agent-ab-offline"] in calls  # fmt: skip
+    assert ["network", "connect", "agent-ab-offline", "ollama"] in calls
+    run = next(c for c in calls if c[0] == "run")
+    assert run[run.index("--network") + 1] == "agent-ab-offline"
+    assert "--add-host" not in run
+    assert run[run.index("--endpoint") + 1] == "http://ollama:11434"  # localhost -> container
+    session = trace.spans_of_kind(SpanKind.AGENT_SESSION)[0]
+    assert session.attributes["network"] == "agent-ab-offline"
+    assert session.attributes["network_internal"] is True
+
+    # A second run reuses the network instead of creating it again.
+    _run(path, tmp_path)
+    creates = [c for c in _docker_calls(docker_log) if c[:2] == ["network", "create"]]
+    assert len(creates) == 1
+
+
+def test_offline_docker_refuses_a_named_network_that_is_not_internal(
+    tmp_path: Path, docker_log: Path
+) -> None:
+    Path(f"{docker_log}.networks.json").write_text('{"lab": false}', encoding="utf-8")
+    path = _experiment(
+        tmp_path, ENDPOINT_AGENT, sandbox={"type": "docker", "image": "agent", "network": "lab"}
+    )
+    result, _, _ = _run(path, tmp_path)
+    assert result.task_success is False
+    assert "'lab' is not internal" in result.error
+    assert not any(c[0] == "run" for c in _docker_calls(docker_log))  # agent never started
+
+    missing = _experiment(
+        tmp_path, ENDPOINT_AGENT, sandbox={"type": "docker", "image": "agent", "network": "nope"}
+    )
+    result, _, _ = _run(missing, tmp_path)
+    assert "docker network create --internal nope" in result.error
+
+
+def test_offline_docker_reports_a_missing_model_container(
+    tmp_path: Path, docker_log: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("FAKE_DOCKER_NO_CONTAINER", "1")
+    path = _experiment(
+        tmp_path,
+        ENDPOINT_AGENT,
+        sandbox={"type": "docker", "image": "agent", "model_container": "ollama"},
+    )
+    result, _, _ = _run(path, tmp_path)
+    assert result.task_success is False
+    assert "could not connect model container 'ollama'" in result.error
+
+
+def test_online_docker_defaults_to_bridge_with_a_host_alias(
+    tmp_path: Path, docker_log: Path
+) -> None:
+    path = _experiment(
+        tmp_path, ENDPOINT_AGENT, sandbox={"type": "docker", "image": "agent"}, offline=False
+    )
+    result, _, _ = _run(path, tmp_path)
+    assert result.task_success, result.error
+    calls = _docker_calls(docker_log)
+    assert not any(c[0] == "network" for c in calls)
+    run = calls[0]
+    assert run[run.index("--network") + 1] == "bridge"
+    assert "host.docker.internal:host-gateway" in run
+    assert run[run.index("--endpoint") + 1] == "http://host.docker.internal:11434"
+
+
+@pytest.mark.parametrize("network", ["bridge", "host", "default"])
+def test_offline_experiments_reject_docker_networks_with_internet(network: str) -> None:
+    docker = {"type": "docker", "image": "agent", "network": network}
+    with pytest.raises(ValidationError, match="docker network with internet access"):
+        ExperimentConfig.model_validate(_exp({}, sandbox=docker))
+    per_variant = _exp({"sandbox": docker})
+    with pytest.raises(ValidationError, match=r"variants \['A'\]"):
+        ExperimentConfig.model_validate(per_variant)
+    # Allowed once the experiment is not offline, or with an internal / no network.
+    ExperimentConfig.model_validate(_exp({}, sandbox=docker, offline=False))
+    for ok in ("none", "agent-ab-offline", "my-internal-net"):
+        ExperimentConfig.model_validate(_exp({}, sandbox={**docker, "network": ok}))
+
+
+@pytest.mark.parametrize("race", ["internal", "open"])
+def test_offline_docker_rechecks_a_network_created_by_someone_else(
+    tmp_path: Path, docker_log: Path, monkeypatch: pytest.MonkeyPatch, race: str
+) -> None:
+    # Another process creates agent-ab-offline between our inspect and our create.
+    monkeypatch.setenv("FAKE_DOCKER_RACE", race)
+    path = _experiment(tmp_path, ENDPOINT_AGENT, sandbox={"type": "docker", "image": "agent"})
+    result, _, _ = _run(path, tmp_path)
+    started = any(c[0] == "run" for c in _docker_calls(docker_log))
+    if race == "internal":
+        assert result.task_success, result.error
+        assert started
+    else:
+        assert result.task_success is False
+        assert "'agent-ab-offline' is not internal" in result.error
+        assert not started
+
+
+@pytest.mark.parametrize("args", [["--network", "x"], ["--net=x"], ["--network=host"]])
+def test_docker_extra_args_cannot_add_a_network(args: list[str]) -> None:
+    docker = {"type": "docker", "image": "agent", "extra_args": args}
+    with pytest.raises(ValidationError, match="set the network with `network:`"):
+        ExperimentConfig.model_validate(_exp({}, sandbox=docker, offline=False))
+
+
+def test_every_docker_call_uses_the_same_daemon(tmp_path: Path, docker_log: Path) -> None:
+    path = _experiment(
+        tmp_path,
+        {**ENDPOINT_AGENT, "env": {"DOCKER_HOST": "tcp://variant:2375"}},
+        sandbox={"type": "docker", "image": "agent", "model_container": "ollama"},
+    )
+    result, _, _ = _run(path, tmp_path)
+    assert result.task_success, result.error
+    calls = _docker_calls(docker_log)
+    hosts = Path(f"{docker_log}.hosts").read_text(encoding="utf-8").splitlines()
+    assert [c[0] for c in calls] == ["network", "network", "network", "network", "run", "rm"]
+    assert set(hosts) == {"tcp://variant:2375"}  # inspect, create, connect, run and rm

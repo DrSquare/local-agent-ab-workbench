@@ -30,6 +30,7 @@ from urllib.parse import urlsplit, urlunsplit
 from agent_ab.schemas.sandbox import (
     AGENT_SCRATCH,
     AGENT_WORKSPACE,
+    OFFLINE_NETWORK,
     DockerSandbox,
     KubernetesSandbox,
 )
@@ -179,29 +180,109 @@ class _ContainerPaths:
 class DockerRunSandbox(_ContainerPaths):
     kind = "docker"
 
-    def __init__(self, config: DockerSandbox, workspace: Path, scratch: Path, base_dir: Path):
+    def __init__(
+        self,
+        config: DockerSandbox,
+        workspace: Path,
+        scratch: Path,
+        base_dir: Path,
+        *,
+        offline: bool = False,
+    ):
         self.config = config
         self.workspace = workspace
         self.scratch = scratch
         self.base_dir = base_dir
+        self.offline = offline
+        self.network = config.network or (OFFLINE_NETWORK if offline else "bridge")
+        # Offline runs use an internal network: no route to the internet or to the host.
+        self.internal = offline and self.network != "none"
         self.name = f"agentab-{secrets.token_hex(6)}"
         self._docker: list[str] | None = None
+        # One environment for every docker call, so DOCKER_HOST / DOCKER_CONTEXT set in env
+        # make setup, run, kill and rm all talk to the same daemon.
+        self._client_env: dict[str, str] = {**os.environ, **config.env}
 
     def endpoint(self, endpoint: str) -> str:
         if self.config.model_endpoint:
             return self.config.model_endpoint.rstrip("/")
-        if self.config.network == "host":
+        if self.network == "host":
             return endpoint
+        if self.internal:
+            # The host is unreachable from an internal network; the model container is not.
+            return rewrite_local_endpoint(endpoint, self.config.model_container)
         return rewrite_local_endpoint(endpoint, self.config.host_alias)
 
     def prepare(self, env: dict[str, str]) -> None:
+        self._client_env = {**os.environ, **self.config.env, **env}
         self._docker = _command_prefix(self.config.executable, "docker")
+        if self.internal:
+            self._ensure_internal_network()
+
+    def _docker_cmd(self, *args: str) -> subprocess.CompletedProcess:
+        return subprocess.run(
+            [*(self._docker or []), *args],
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=60,
+            env=self._client_env,
+        )
+
+    def _network_internal(self) -> bool | None:
+        """True or False from `docker network inspect`; None if the network doesn't exist."""
+
+        inspect = self._docker_cmd("network", "inspect", "--format", "{{.Internal}}", self.network)
+        if inspect.returncode != 0:
+            return None
+        return inspect.stdout.strip().lower() == "true"
+
+    def _ensure_internal_network(self) -> None:
+        """Create the managed internal network if needed; refuse any network that isn't."""
+
+        internal = self._network_internal()
+        if internal is None:
+            if self.network != OFFLINE_NETWORK:
+                raise SandboxError(
+                    f"docker network {self.network!r} does not exist. Create it with "
+                    f"`docker network create --internal {self.network}`."
+                )
+            created = self._docker_cmd(
+                "network",
+                "create",
+                "--internal",
+                "--label",
+                "app=agent-ab-workbench",
+                self.network,
+            )
+            # Another run may have created it in the meantime: fine, if it is internal.
+            if created.returncode != 0 and "already exists" not in created.stderr:
+                raise SandboxError(
+                    f"could not create docker network {self.network!r}: {created.stderr.strip()}"
+                )
+            # Check what actually exists, whoever created it.
+            internal = self._network_internal()
+        if internal is None:
+            raise SandboxError(f"docker network {self.network!r} could not be inspected")
+        if not internal:
+            raise SandboxError(
+                f"offline=true, but docker network {self.network!r} is not internal and lets "
+                "the agent reach the internet. Use an --internal network, or set offline: false."
+            )
+        container = self.config.model_container
+        if container:
+            connected = self._docker_cmd("network", "connect", self.network, container)
+            if connected.returncode != 0 and "already exists" not in connected.stderr:
+                raise SandboxError(
+                    f"could not connect model container {container!r} to {self.network!r}: "
+                    f"{connected.stderr.strip()}"
+                )
 
     def command(self, argv: list[str], env: dict[str, str]) -> list[str]:
         c = self.config
         cmd = [*(self._docker or [c.executable]), "run", "--rm", "-i", "--name", self.name]
-        cmd += ["--network", c.network, "--pull", c.pull]
-        if c.host_alias and c.network not in {"none", "host"}:
+        cmd += ["--network", self.network, "--pull", c.pull]
+        if c.host_alias and not self.internal and self.network not in {"none", "host"}:
             cmd += ["--add-host", f"{c.host_alias}:host-gateway"]
         cmd += ["-v", f"{self.workspace.resolve()}:{AGENT_WORKSPACE}"]
         cmd += ["-v", f"{self.scratch.resolve()}:{AGENT_SCRATCH}"]
@@ -229,28 +310,25 @@ class DockerRunSandbox(_ContainerPaths):
         return cmd
 
     def start(self, argv: list[str], env: dict[str, str], stdin: bool) -> subprocess.Popen:
-        full_env = {**os.environ, **self.config.env, **env}
-        return _spawn(self.command(argv, env), cwd=None, env=full_env, stdin=True)
+        self._client_env = {**os.environ, **self.config.env, **env}
+        return _spawn(self.command(argv, env), cwd=None, env=self._client_env, stdin=True)
 
     def stop(self, proc: subprocess.Popen) -> None:
         if self._docker:
-            subprocess.run(
-                [*self._docker, "kill", self.name], capture_output=True, check=False, timeout=30
-            )
+            self._docker_cmd("kill", self.name)
         kill_tree(proc)
 
     def finish(self, failed: bool) -> None:
         if self._docker:
-            subprocess.run(
-                [*self._docker, "rm", "-f", self.name], capture_output=True, check=False, timeout=60
-            )
+            self._docker_cmd("rm", "-f", self.name)
 
     def describe(self) -> dict[str, Any]:
         return {
             "sandbox": "docker",
             "image": self.config.image,
             "container": self.name,
-            "network": self.config.network,
+            "network": self.network,
+            "network_internal": self.internal,
         }
 
 
@@ -518,10 +596,11 @@ def open_sandbox(
     task_id: str,
     variant_id: str,
     max_seconds: int,
+    offline: bool = False,
 ):
     kind = getattr(config, "type", "local") if config is not None else "local"
     if kind == "docker":
-        return DockerRunSandbox(config, workspace, scratch, base_dir)
+        return DockerRunSandbox(config, workspace, scratch, base_dir, offline=offline)
     if kind == "kubernetes":
         return KubernetesPodSandbox(
             config,

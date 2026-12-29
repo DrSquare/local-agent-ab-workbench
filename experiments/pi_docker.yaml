@@ -1,8 +1,9 @@
 name: pi_docker_ab_v1
 description: >-
   The pi A/B from pi_smoke.yaml, with every task run in a fresh Docker container
-  (docker build -t agent-ab/pi:0.74.2 docker/pi). The model stays on the host's Ollama,
-  reached through host.docker.internal.
+  (docker build -t agent-ab/pi:0.74.2 docker/pi). Offline: the container sits on the
+  internal network agent-ab-offline, which has no route to the internet, and reaches
+  the Ollama container named below on that network. See docs/SANDBOXES.md.
 offline: true
 seed: 7
 repetitions: 1
@@ -13,7 +14,7 @@ baseline:
 sandbox:
   type: docker
   image: agent-ab/pi:0.74.2
-  network: bridge            # use an internal network to cut internet access, see README
+  model_container: ollama    # docker run -d --name ollama ... ollama/ollama (see docs/SANDBOXES.md)
   cpus: 2
   memory: 4g
   pids_limit: 512
@@ -26,7 +27,7 @@ agents:
     tool_policy_override:
       allow_tools: [shell, edit_file]
     env:
-      PI_CODING_AGENT_DIR: ../integrations/pi/agent-container   # copied into the container
+      PI_CODING_AGENT_DIR: ../integrations/pi/agent-offline   # copied in; baseUrl http://ollama:11434
   B:
     label: pi_candidate_prompt
     harness: pi
@@ -36,7 +37,7 @@ agents:
       allow_tools: [shell, edit_file]
       block_tools: [browser_localhost]
     env:
-      PI_CODING_AGENT_DIR: ../integrations/pi/agent-container
+      PI_CODING_AGENT_DIR: ../integrations/pi/agent-offline
 taskpack: ../taskpacks/desktop_basics/tasks.yaml
 limits:
   max_seconds_per_task: 300

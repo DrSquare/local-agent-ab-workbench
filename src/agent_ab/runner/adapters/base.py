@@ -41,6 +41,7 @@ class AdapterContext:
     harness: HarnessProfile | None = None
     tools: ResolvedTools | None = None
     sandbox: Any = None
+    offline: bool = True
 
 
 @dataclass

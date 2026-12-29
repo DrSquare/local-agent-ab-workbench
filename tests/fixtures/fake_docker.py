@@ -1,6 +1,7 @@
 """A stand-in for the docker CLI: runs the container command locally with mounts mapped.
 
-Logs each invocation as one JSON line to $FAKE_DOCKER_LOG.
+Logs each invocation as one JSON line to $FAKE_DOCKER_LOG. Networks live in
+$FAKE_DOCKER_LOG.networks.json as {name: internal}; tests can pre-seed it.
 """
 
 import json
@@ -27,7 +28,40 @@ VALUED = {
 args = sys.argv[1:]
 with open(os.environ["FAKE_DOCKER_LOG"], "a", encoding="utf-8") as log:
     log.write(json.dumps(args) + "\n")
+with open(os.environ["FAKE_DOCKER_LOG"] + ".hosts", "a", encoding="utf-8") as hosts:
+    hosts.write(os.environ.get("DOCKER_HOST", "") + "\n")
 if args[0] in {"kill", "rm"}:
+    sys.exit(0)
+if args[0] == "network":
+    state_file = os.environ["FAKE_DOCKER_LOG"] + ".networks.json"
+    networks = {}
+    if os.path.exists(state_file):
+        with open(state_file) as handle:
+            networks = json.load(handle)
+    action, name = args[1], args[-1]
+    if action == "inspect":
+        race = os.environ.get("FAKE_DOCKER_RACE")
+        if race and name not in networks:
+            # Another process creates the network right after this failed inspect.
+            networks[name] = race == "internal"
+            with open(state_file, "w") as out:
+                json.dump(networks, out)
+            print(f"Error: No such network: {name}", file=sys.stderr)
+            sys.exit(1)
+        if name not in networks:
+            print(f"Error: No such network: {name}", file=sys.stderr)
+            sys.exit(1)
+        print("true" if networks[name] else "false")
+    elif action == "create":
+        if name in networks:
+            print(f"Error: network with name {name} already exists", file=sys.stderr)
+            sys.exit(1)
+        networks[name] = "--internal" in args
+        with open(state_file, "w") as out:
+            json.dump(networks, out)
+    elif action == "connect" and os.environ.get("FAKE_DOCKER_NO_CONTAINER"):
+        print(f"Error: No such container: {name}", file=sys.stderr)
+        sys.exit(1)
     sys.exit(0)
 assert args[0] == "run", args
 mounts, env_keys, i = [], [], 1

@@ -345,6 +345,7 @@ class ExperimentRunner:
                             run_id=run_id,
                             harness=harness,
                             tools=tools,
+                            offline=self.experiment.offline,
                             sandbox=sandbox,
                         )
                         outcome = adapter.run(ctx)

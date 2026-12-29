@@ -22,7 +22,7 @@ from agent_ab.schemas.common import (
 )
 from agent_ab.schemas.harness import HarnessOptions
 from agent_ab.schemas.metrics import MetricSelection
-from agent_ab.schemas.sandbox import SandboxConfig, sandbox_kind
+from agent_ab.schemas.sandbox import OFFLINE_NETWORK, OPEN_NETWORKS, SandboxConfig, sandbox_kind
 from agent_ab.yaml_io import load_yaml_mapping
 
 
@@ -223,6 +223,19 @@ class ExperimentConfig(StrictBaseModel):
             raise ValueError(
                 f"offline=true allows only local judges, but these call a remote service: {remote}. "
                 "Use an ollama or localhost judge, or set offline: false."
+            )
+        open_docker = [
+            v
+            for v in self.agents
+            if sandbox_kind(self.sandbox_for(v)) == "docker"
+            and self.sandbox_for(v).network in OPEN_NETWORKS
+        ]
+        if self.offline and open_docker:
+            raise ValueError(
+                f"offline=true keeps agents off the internet, but variants {open_docker} use a "
+                "docker network with internet access (bridge or host). Leave network unset to "
+                f"use the internal network {OFFLINE_NETWORK!r}, name another internal network, "
+                "or set offline: false."
             )
         clusters = [v for v in self.agents if sandbox_kind(self.sandbox_for(v)) == "kubernetes"]
         if self.offline and clusters:

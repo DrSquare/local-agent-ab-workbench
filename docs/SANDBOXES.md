@@ -32,7 +32,8 @@ Agent images need the agent CLI, `sh` and `tar`. See `docker/README.md` and
 sandbox:
   type: docker
   image: agent-ab/pi:0.74.2       # docker build -t agent-ab/pi:0.74.2 docker/pi
-  network: bridge                 # none | bridge | host | <network name>
+  # network: agent-ab-offline     # default when offline: true; bridge when offline: false
+  model_container: ollama         # offline: the container serving the model
   cpus: 2
   memory: 4g
   pids_limit: 512
@@ -45,24 +46,35 @@ sandbox:
   # extra_args: [--security-opt, no-new-privileges]
 ```
 
-- **Model access.** A localhost `{endpoint}`, such as Ollama on your machine, is rewritten to
-  `host.docker.internal`, and the container gets
-  `--add-host host.docker.internal:host-gateway`. That works on Docker Desktop and on Linux.
-  Agents that read the endpoint from their own config file need a config that names
-  `host.docker.internal`: `integrations/pi/agent-container/models.json` is that file for pi.
-  `experiments/pi_docker.yaml` uses it.
-- **Network.** `bridge` lets the agent reach the internet. To allow only the model, create an
-  internal network and run the model server on it:
+- **Offline means no internet.** With `offline: true` (the default), the container joins
+  `agent-ab-offline`, a network the workbench creates with `docker network create --internal`.
+  Containers on it can reach each other but have no route to the internet. `bridge` and
+  `host` are refused, `--network` in `extra_args` is refused, and a network you name must be
+  internal: the workbench checks with `docker network inspect` before starting the agent.
+- **The host is not fully hidden on Linux.** The host keeps an address on the internal
+  network's bridge, so a host service listening on all interfaces (`0.0.0.0`) is reachable
+  from the agent at that address. Bind host services to `127.0.0.1`, or add a host firewall
+  rule that drops traffic from the network's subnet (`docker network inspect agent-ab-offline`
+  shows it), if the agent must not reach them. A proxy on the host that listens on all
+  interfaces would give the agent the internet back.
+- **Model access when offline.** The host's Ollama is unreachable from an internal network, so
+  run the model in a container and name it in `model_container:`. The workbench connects that
+  container to the network and rewrites localhost `{endpoint}` values to its name
+  (`http://localhost:11434` becomes `http://ollama:11434`). To reuse the models you already
+  pulled, mount the host's Ollama directory:
 
   ```bash
-  docker network create --internal agent-eval
-  docker run -d --name ollama --network agent-eval -v ollama:/root/.ollama ollama/ollama
-  docker network connect bridge ollama   # so you can still pull models
+  docker run -d --name ollama -v ~/.ollama:/root/.ollama ollama/ollama
   ```
 
-  Then set `network: agent-eval` and `model_endpoint: http://ollama:11434`. The workbench
-  doesn't check `limits.allow_network` against the Docker network: the network you choose is
-  what the agent gets.
+  The Ollama container stays on the default bridge too, so you can still pull models with it.
+  Agents that read the endpoint from their own config file need a config that names the
+  container: `integrations/pi/agent-offline/models.json` is that file for pi, and
+  `experiments/pi_docker.yaml` uses it. `model_endpoint:` overrides the rewritten URL.
+- **Model access when online.** With `offline: false` the default network is `bridge`. A
+  localhost `{endpoint}` is rewritten to `host.docker.internal`, and the container gets
+  `--add-host host.docker.internal:host-gateway`, which works on Docker Desktop and on Linux.
+  `integrations/pi/agent-container/models.json` is the pi config for that setup.
 - **Secrets.** Environment values are passed through the docker CLI's own environment as
   `-e NAME`, so they never appear on its command line or in the trace.
 
