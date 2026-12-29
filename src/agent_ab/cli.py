@@ -471,6 +471,13 @@ def serve_command(
     open_browser: Annotated[
         bool, typer.Option("--open/--no-open", help="Open the GUI in a browser.")
     ] = False,
+    token: Annotated[
+        str | None,
+        typer.Option(
+            envvar="AGENT_AB_TOKEN",
+            help="API access token (default: a new random one per launch).",
+        ),
+    ] = None,
 ) -> None:
     """Serve the workbench GUI and local API on http://127.0.0.1 only."""
 
@@ -482,14 +489,24 @@ def serve_command(
         failure("Serve", "the GUI needs extra packages: pip install -e '.[gui]'")
         raise typer.Exit(code=1) from exc
 
-    url = f"http://127.0.0.1:{port}"
-    console.print(Text(f"Agent A/B Workbench at {url}  (Ctrl+C to stop)"))
+    from agent_ab.server.security import new_token
+
+    token = token or new_token()
+    from urllib.parse import quote
+
+    url = f"http://127.0.0.1:{port}/?token={quote(token, safe='')}"
+    console.print(Text(f"Agent A/B Workbench at {url}  (Ctrl+C to stop)"), soft_wrap=True)
+    console.print(
+        Text("Open this link once per browser; API clients send the token as X-Agent-AB-Token."),
+        soft_wrap=True,
+    )
     if open_browser:
         import threading
         import webbrowser
 
         threading.Timer(1.0, lambda: webbrowser.open(url)).start()
-    uvicorn.run(create_app(project, runs_dir), host="127.0.0.1", port=port, log_level="warning")
+    app_ = create_app(project, runs_dir, token=token)
+    uvicorn.run(app_, host="127.0.0.1", port=port, log_level="warning")
 
 
 def _is_closed_pipe(exc: OSError) -> bool:

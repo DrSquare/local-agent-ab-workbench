@@ -16,7 +16,7 @@ This repository currently implements:
 ```bash
 python -m pip install -e '.[gui]'
 agent-ab run experiments/demo_mock_ab.yaml      # offline mock A/B, about 2 seconds
-agent-ab serve --open                           # http://127.0.0.1:8765
+agent-ab serve --open                           # prints http://127.0.0.1:8765/?token=...
 ```
 
 | Page | What it shows |
@@ -30,6 +30,16 @@ agent-ab serve --open                           # http://127.0.0.1:8765
 
 The server binds to 127.0.0.1 only. The GUI is plain HTML, CSS, and JavaScript served by the
 backend: no build step and no requests to other hosts.
+
+Because the API can start agents, it also refuses requests that could come from a web page
+rather than from you:
+
+- **Host check.** The `Host` header must be a loopback name, which blocks DNS rebinding.
+- **Origin check.** Requests that change state from any other origin are refused.
+- **Access token.** Every `/api` call needs the per-launch token. Open the link `agent-ab serve`
+  prints once per browser; it stores the token in a strict same-site cookie. Scripts send it as
+  the `X-Agent-AB-Token` header. Set `AGENT_AB_TOKEN` (or `--token`) to keep the same token
+  across launches.
 
 ## Run experiments from the CLI
 

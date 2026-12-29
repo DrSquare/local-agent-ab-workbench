@@ -31,12 +31,23 @@ async function api(path, options = {}) {
   const res = await fetch(path, init);
   let payload = null;
   try { payload = await res.json(); } catch { payload = null; }
+  if (res.status === 401) showAuthHelp();
   if (!res.ok) {
     let detail = payload && payload.detail;
     if (Array.isArray(detail)) detail = detail.map((d) => `${(d.loc || []).join(".")}: ${d.msg}`).join("; ");
     throw new Error(detail || `${res.status} ${res.statusText}`);
   }
   return payload;
+}
+
+// Shown once when the API refuses the browser: it was opened without the token link.
+function showAuthHelp() {
+  if (document.getElementById("auth-help")) return;
+  // On <body>, outside #app, so page re-renders don't remove it.
+  document.body.append(h("div", { id: "auth-help", class: "card stack auth-help", role: "alert" },
+    h("h2", {}, "Access token needed"),
+    h("div", {}, "This workbench only answers browsers that opened the link printed by ", h("code", {}, "agent-ab serve"),
+      " (it ends in ", h("code", {}, "/?token=…"), "). Open that link once and this page will work.")));
 }
 
 function toast(message, kind = "info") {
@@ -904,8 +915,15 @@ async function health() {
   const dot = document.getElementById("health-dot");
   const text = document.getElementById("health-text");
   try {
-    await api("/api/health");
-    dot.className = "dot ok"; text.textContent = "Local server connected";
+    const status = await api("/api/health");
+    if (status.authorized === false) {
+      dot.className = "dot bad"; text.textContent = "Connected, no access token";
+      showAuthHelp();
+    } else {
+      dot.className = "dot ok"; text.textContent = "Local server connected";
+      const banner = document.getElementById("auth-help");
+      if (banner) { banner.remove(); route(); }  // access came back (token opened in another tab)
+    }
   } catch {
     dot.className = "dot bad"; text.textContent = "Server unreachable";
   }

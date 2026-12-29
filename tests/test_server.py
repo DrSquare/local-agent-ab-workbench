@@ -11,6 +11,10 @@ from fastapi.testclient import TestClient
 from agent_ab.config import validate_experiment_bundle
 from agent_ab.server.app import create_app
 
+TOKEN = "test-token"
+BASE = "http://127.0.0.1:8765"
+AUTH = {"X-Agent-AB-Token": TOKEN}
+
 ROOT = Path(__file__).resolve().parents[1]
 
 
@@ -23,7 +27,7 @@ def project(tmp_path: Path) -> Path:
 
 @pytest.fixture
 def client(project: Path) -> TestClient:
-    return TestClient(create_app(project))
+    return TestClient(create_app(project, token=TOKEN), base_url=BASE, headers=AUTH)
 
 
 def _wait(client: TestClient, run_id: str) -> dict:
@@ -198,3 +202,66 @@ def test_metrics_endpoint_flags_computed_metrics(client: TestClient) -> None:
 
     assert metrics["task_success"]["computed"] is True
     assert metrics["rag_faithfulness"]["computed"] is False
+
+
+# --- local access protection (DNS rebinding, cross-origin, token) -----------------------
+
+
+def _bare(project: Path, **kwargs) -> TestClient:
+    return TestClient(create_app(project, token=TOKEN), base_url=BASE, **kwargs)
+
+
+def test_foreign_host_header_is_refused(project: Path) -> None:
+    rebinding = TestClient(create_app(project, token=TOKEN), base_url="http://evil.example:8765")
+    response = rebinding.get("/api/experiments", headers=AUTH)
+    assert response.status_code == 403
+    assert response.json()["detail"] == "host not allowed"
+    assert rebinding.get("/").status_code == 403
+    ok = TestClient(create_app(project, token=TOKEN), base_url=BASE, headers=AUTH)
+    for host in ("localhost:8765", "[::1]:8765", "127.0.0.1"):
+        assert ok.get("/api/experiments", headers={"host": host}).status_code == 200
+    for host in ("127.0.0.1.evil.example", "localhost.evil.example:8765", "[::2]:8765"):
+        assert ok.get("/api/experiments", headers={"host": host}).status_code == 403
+
+
+def test_api_needs_the_token_but_health_and_gui_do_not(project: Path) -> None:
+    client = _bare(project)
+    assert client.get("/api/experiments").status_code == 401
+    assert client.get("/api/experiments", headers={"X-Agent-AB-Token": "wrong"}).status_code == 401
+    assert client.get("/").status_code == 200
+    assert client.get("/static/app.js").status_code == 200
+    health = client.get("/api/health").json()
+    assert health == {"ok": True, "authorized": False}  # no paths without the token
+    assert "project_root" in client.get("/api/health", headers=AUTH).json()
+
+
+def test_token_link_sets_a_strict_cookie_and_strips_the_url(project: Path) -> None:
+    client = _bare(project, follow_redirects=False)
+    assert client.get("/?token=wrong").status_code == 401
+    opened = client.get(f"/?token={TOKEN}")
+    assert opened.status_code == 303 and opened.headers["location"] == "/"
+    cookie = opened.headers["set-cookie"].lower()
+    assert "httponly" in cookie and "samesite=strict" in cookie
+    assert client.get("/api/experiments").status_code == 200  # cookie now sent
+    assert "agent_ab_token_8765=" in cookie  # per port: workbenches on other ports keep theirs
+
+
+def test_printed_link_encodes_custom_tokens(project: Path) -> None:
+    from urllib.parse import quote
+
+    token = "abc+1&2#3"
+    client = TestClient(create_app(project, token=token), base_url=BASE, follow_redirects=False)
+    assert client.get(f"/?token={quote(token, safe='')}").status_code == 303
+    assert client.get(f"/?token={token}").status_code == 401  # unencoded: + and & mangle it
+
+
+def test_cross_origin_writes_are_refused(project: Path) -> None:
+    client = _bare(project, headers=AUTH)
+    body = {"experiment": "demo_mock_ab", "task_ids": ["rename_todo"]}
+    refused = client.post("/api/runs", json=body, headers={"Origin": "http://evil.example"})
+    assert refused.status_code == 403
+    other_port = client.post("/api/runs", json=body, headers={"Origin": "http://127.0.0.1:9999"})
+    assert other_port.status_code == 403
+    same = client.post("/api/runs", json=body, headers={"Origin": BASE})
+    assert same.status_code == 202
+    _wait(client, same.json()["run_id"])
