@@ -1,0 +1,38 @@
+# pi coding agent (npm i -g @earendil-works/pi-coding-agent), one-shot with a JSON event stream.
+id: pi
+description: pi coding agent, print mode with --mode json events. No sessions, skills, extensions or context files.
+docs: https://github.com/earendil-works/pi
+verified: pi 0.74.2 --help and built-in tool list (read, bash, edit, write, grep, find, ls), 2026-12-29
+command:
+  - pi
+  - --mode
+  - json
+  - -p
+  - --no-session
+  - --offline
+  - --no-context-files
+  - --no-skills
+  - --no-extensions
+  - --provider
+  - "{provider}"
+  - --model
+  - "{model}"
+  - "{tool_args}"
+  - "{extra_args}"
+  - --append-system-prompt
+  - "{system_prompt_file}"
+  - "@{user_prompt_file}"
+tools:
+  mode: allow
+  args: ["--tools", "{tools}"]
+  none_args: ["--no-tools"]
+  map:
+    list_files: ls
+    read_file: read
+    write_file: write
+    edit_file: edit
+    search_files: grep
+    find_files: find
+    shell: bash
+  native: [read, bash, edit, write, grep, find, ls]
+output: pi_json

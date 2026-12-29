@@ -44,7 +44,13 @@ def test_experiments_list_marks_runnable_variants(client: TestClient) -> None:
 
     assert cards["demo_mock_ab"]["valid"] is True
     assert all(v["runnable"] for v in cards["demo_mock_ab"]["variants"])
-    assert not any(v["runnable"] for v in cards["demo_openclaw_prompt_ab"]["variants"])
+    openclaw = cards["demo_openclaw_prompt_ab"]["variants"][0]
+    assert openclaw["runnable"] and openclaw["harness"] == "openclaw"
+    assert (openclaw["tools_mode"], openclaw["tools"]) == ("deny", ["exec"])
+    pi_aks = cards["pi_aks"]["variants"][0]
+    assert (pi_aks["harness"], pi_aks["sandbox"]) == ("pi", "kubernetes")
+    assert pi_aks["tools"] == ["ls", "read", "write", "bash", "edit"]
+    assert cards["demo_mock_ab"]["variants"][0]["sandbox"] is None
 
 
 def test_experiment_lookup_rejects_traversal(client: TestClient) -> None:

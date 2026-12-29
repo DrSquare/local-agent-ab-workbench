@@ -13,8 +13,11 @@ from rich.text import Text
 
 from agent_ab.config import (
     ConfigLoadError,
+    builtin_harnesses,
+    load_harness,
     load_prompt_object,
     load_taskpack,
+    resolve_variant_harnesses,
     validate_experiment_bundle,
 )
 from agent_ab.schemas.evaluators import DEEPEVAL_CATALOG
@@ -67,7 +70,12 @@ def validate_experiment_command(
     judges = experiment.metrics.used_judges()
     if judges:
         rows.append(("Judges", ", ".join(f"{n}: {j.label}" for n, j in judges.items())))
+    dropped: list[str] = []
+    if prompts:
+        rows += _variant_rows(experiment, prompts, path.parent, dropped)
     success("experiment", experiment.name, rows)
+    for note in dropped:
+        err_console.print(Text(f"warning: {note}"), soft_wrap=True)
     for name, judge in experiment.metrics.judges.items():
         if judge.api_key is not None:
             err_console.print(
@@ -169,6 +177,90 @@ def metrics_command(
             spec.description,
         )
     console.print(deepeval_table)
+
+
+def _variant_rows(experiment, prompts, base_dir: Path, notes: list[str]) -> list[tuple[str, str]]:
+    """One line per CLI variant: harness, sandbox, tools, and the command it will run."""
+
+    from agent_ab.runner.adapters.generic_cli import preview_command
+    from agent_ab.schemas.sandbox import sandbox_kind
+
+    rows: list[tuple[str, str]] = []
+    resolved = resolve_variant_harnesses(experiment, prompts, base_dir)
+    for vid, (profile, tools) in resolved.items():
+        variant = experiment.agents[vid]
+        if variant.adapter == "mock":
+            continue
+        model = variant.model_override or prompts[vid].model
+        where = sandbox_kind(experiment.sandbox_for(vid))
+        if tools.configured:
+            names = ", ".join(tools.passed) or "none"
+            tool_text = f"deny {names}" if tools.mode == "deny" else names
+        else:
+            tool_text = "harness defaults"
+        rows.append(
+            (f"Agent {vid}", f"{profile.id if profile else 'command'} · {where} · tools: {tool_text}")
+        )
+        argv = preview_command(
+            profile, variant.command, variant.harness_options, tools,
+            model.name, str(model.provider), model.endpoint,
+        )
+        rows.append((f"Command {vid}", " ".join(argv)))
+        if tools.dropped:
+            agent = profile.id if profile else "the agent"
+            what = (
+                f"blocked but {agent} cannot switch them off"
+                if tools.mode == "deny"
+                else f"enabled but not passed to {agent}"
+            )
+            notes.append(
+                f"variant {vid}: {', '.join(tools.dropped)} {what} (no {agent} name). Map them "
+                "with harness_options.tool_map; the trace scan still flags their use."
+            )
+    return rows
+
+
+@app.command("harnesses")
+def harnesses_command(
+    name: Annotated[
+        str | None, typer.Argument(help="Show one profile in full (built-in name or path).")
+    ] = None,
+) -> None:
+    """List built-in agent harness profiles (pi, openclaw, hermes), or show one."""
+
+    if name is not None:
+        try:
+            profile = load_harness(name, Path.cwd())
+        except ConfigLoadError as exc:
+            failure("Harness", str(exc))
+            raise typer.Exit(code=1) from exc
+        rows = [
+            ("Command", " ".join(profile.command)),
+            ("Output", str(profile.output)),
+            ("Verified", profile.verified or "-"),
+        ]
+        if profile.env:
+            rows.append(("Env", ", ".join(f"{k}={v}" for k, v in profile.env.items())))
+        if profile.tools:
+            t = profile.tools
+            rows.append(("Tools", f"{t.mode} via {' '.join(t.args) or '-'}"))
+            rows.append(("Tool map", ", ".join(f"{k}->{v}" for k, v in t.map.items()) or "-"))
+            rows.append(("Native tools", ", ".join(t.native) or "-"))
+        success("harness", profile.id, rows)
+        return
+    table = data_table(
+        "Agent harness profiles (use as agents.<id>.harness)",
+        ["Name", "Output", "Tools", "Description"],
+        wide="Description",
+    )
+    for key in builtin_harnesses():
+        profile = load_harness(key, Path.cwd())
+        tools = f"{profile.tools.mode}: {', '.join(profile.tools.native)}" if profile.tools else "-"
+        table.add_row(
+            Text(profile.id, style="accent"), str(profile.output), tools,
+            profile.description or "",
+        )
+    console.print(table)
 
 
 @app.command("render-prompt")

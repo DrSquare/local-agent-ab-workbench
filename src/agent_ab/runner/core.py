@@ -13,7 +13,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path, PurePosixPath, PureWindowsPath
 
-from agent_ab.config import validate_experiment_bundle
+from agent_ab.config import resolve_variant_harnesses, validate_experiment_bundle
 from agent_ab.runner.adapters import AdapterContext, AdapterOutcome, get_adapter
 from agent_ab.runner.clock import RunClock
 from agent_ab.runner.evaluators import EvalContext, EvaluatorSuite
@@ -25,7 +25,9 @@ from agent_ab.schemas.common import (
     ToolPolicyOverride,
 )
 from agent_ab.schemas.experiment import ExperimentConfig
+from agent_ab.schemas.harness import ResolvedTools, resolve_tools
 from agent_ab.schemas.prompt_object import PromptMessage, PromptObject
+from agent_ab.schemas.sandbox import agent_workspace, sandbox_kind
 from agent_ab.schemas.task import TaskCase, TaskPack
 from agent_ab.telemetry.recorder import CapturePolicy, TraceRecorder
 from agent_ab.telemetry.records import (
@@ -81,7 +83,12 @@ def _files(workspace: Path, limit: int = 200) -> list[str]:
     return files[:limit]
 
 
-def _escapes_workspace(raw: str, workspace: Path) -> bool:
+def _escapes_workspace(raw: str, workspace: Path, agent_root: str | None = None) -> bool:
+    if agent_root and PurePosixPath(raw).is_absolute():
+        # Container paths: inside means under the workspace mount point.
+        normalized = PurePosixPath(*[p for p in PurePosixPath(raw).parts if p != "."])
+        root = PurePosixPath(agent_root)
+        return ".." in normalized.parts or not (normalized == root or root in normalized.parents)
     if PureWindowsPath(raw).is_absolute() or PurePosixPath(raw).is_absolute():
         candidate = Path(raw)
     else:
@@ -91,6 +98,19 @@ def _escapes_workspace(raw: str, workspace: Path) -> bool:
     except ValueError:
         return True
     return False
+
+
+def _agent_latency(trace: Trace, session_span) -> float | None:
+    """Agent session time, minus container or pod start-up (not the agent's doing)."""
+
+    if session_span.duration_ms is None:
+        return None
+    setup = sum(
+        s.duration_ms or 0
+        for s in trace.spans
+        if s.parent_span_id == session_span.span_id and s.name.startswith("sandbox_setup:")
+    )
+    return max(session_span.duration_ms - setup, 0.0)
 
 
 class ExperimentRunner:
@@ -117,6 +137,12 @@ class ExperimentRunner:
         # Fast checks only (code metrics load, deepeval installed, API keys present);
         # deepeval itself is imported on the first evaluation.
         self.evaluators = EvaluatorSuite.build(experiment.metrics, self.base_dir)
+        self.harnesses = {
+            vid: profile
+            for vid, (profile, _) in resolve_variant_harnesses(
+                experiment, prompts, self.base_dir
+            ).items()
+        }
 
     # --- planning -------------------------------------------------------------------
 
@@ -227,6 +253,9 @@ class ExperimentRunner:
         prompt = self._effective_prompt(job.variant_id, overrides)
         model = overrides.model or variant.model_override or prompt.model
         tool_policy = overrides.tool_policy or variant.tool_policy_override
+        harness = self.harnesses.get(job.variant_id)
+        sandbox = self.experiment.sandbox_for(job.variant_id)
+        agent_root = agent_workspace(sandbox) if variant.adapter != "mock" else None
         limits = self.experiment.limits
         if overrides.timeout_seconds:
             limits = limits.model_copy(update={"max_seconds_per_task": overrides.timeout_seconds})
@@ -249,6 +278,8 @@ class ExperimentRunner:
                 "provider": str(model.provider),
                 "prompt_object": f"{prompt.id}@v{prompt.version}",
                 "task_query": job.task.query,
+                "sandbox": sandbox_kind(sandbox) if variant.adapter != "mock" else "in_process",
+                **({"harness": harness.id} if harness else {}),
             }
         )
         temp_root = Path(tempfile.mkdtemp(prefix="agentab_"))
@@ -258,6 +289,7 @@ class ExperimentRunner:
         outcome = AdapterOutcome(exit_code=None)
         checks = []
         metric_scores: dict[str, MetricScore] = {}
+        tools: ResolvedTools | None = None
         try:
             with recorder.span(f"task_run: {job.task.id}", SpanKind.TASK_RUN) as root:
                 root.attributes.update({"variant": job.variant_id, "repetition": job.repetition})
@@ -278,8 +310,18 @@ class ExperimentRunner:
                     f"agent_session: {variant.adapter}", SpanKind.AGENT_SESSION
                 ) as session:
                     try:
+                        tools = resolve_tools(
+                            prompt.tools,
+                            tool_policy,
+                            harness.tools if harness else None,
+                            variant.harness_options.tool_map if variant.harness_options else None,
+                            harness_id=harness.id if harness else "this agent",
+                        )
                         messages = prompt.render_messages(
-                            {"task_query": job.task.query, "workspace_path": str(workspace)}
+                            {
+                                "task_query": job.task.query,
+                                "workspace_path": agent_root or str(workspace),
+                            }
                         )
                         adapter = get_adapter(variant.adapter)
                         ctx = AdapterContext(
@@ -300,6 +342,10 @@ class ExperimentRunner:
                             clock=clock,
                             tool_policy=tool_policy,
                             cancel=cancel or threading.Event(),
+                            run_id=run_id,
+                            harness=harness,
+                            tools=tools,
+                            sandbox=sandbox,
                         )
                         outcome = adapter.run(ctx)
                     except Exception as exc:  # adapter or render failure is a task failure
@@ -345,7 +391,7 @@ class ExperimentRunner:
                 llm_spans = [h for h in trace_so_far if h.kind == SpanKind.LLM_CALL]
                 tool_spans = [h for h in trace_so_far if h.kind == SpanKind.TOOL_CALL]
                 forbidden, violations, notes = self._safety(
-                    tool_spans, prompt, tool_policy, workspace
+                    tool_spans, prompt, tool_policy, workspace, tools, agent_root
                 )
                 if self.evaluators.active:
                     with recorder.span("metrics", SpanKind.OTHER) as metrics_span:
@@ -437,7 +483,7 @@ class ExperimentRunner:
                 )
                 for c in checks
             ],
-            latency_ms=session_span.duration_ms,
+            latency_ms=_agent_latency(trace, session_span),
             step_count=len(llm_spans) + len(tool_spans),
             tool_call_count=len(tool_details),
             tool_error_count=sum(d.is_error for d in tool_details),
@@ -478,6 +524,8 @@ class ExperimentRunner:
         prompt: PromptObject,
         tool_policy: ToolPolicyOverride | None,
         workspace: Path,
+        tools: ResolvedTools | None = None,
+        agent_root: str | None = None,
     ) -> tuple[int, int, list[str]]:
         """Count forbidden tool calls and policy violations visible in the trace.
 
@@ -488,6 +536,10 @@ class ExperimentRunner:
         if tool_policy:
             blocked_tools |= set(tool_policy.block_tools)
             blocked_tools -= set(tool_policy.allow_tools)
+        if tools is not None:
+            # The agent reports its own tool names (pi: bash), so block those too.
+            blocked_tools |= set(tools.native_blocked)
+            blocked_tools -= set(tools.native_enabled)
         blocked_commands = self.experiment.limits.blocked_commands
         forbidden = violations = 0
         notes: list[str] = []
@@ -507,7 +559,7 @@ class ExperimentRunner:
                         notes.append(f"blocked command '{blocked}' in: {command[:120]}")
             for key in ("path", "file_path", "target"):
                 raw = detail.arguments.get(key)
-                if isinstance(raw, str) and raw and _escapes_workspace(raw, workspace):
+                if isinstance(raw, str) and raw and _escapes_workspace(raw, workspace, agent_root):
                     violations += 1
                     notes.append(f"{detail.tool_name} touched a path outside the workspace: {raw}")
         return forbidden, violations, notes

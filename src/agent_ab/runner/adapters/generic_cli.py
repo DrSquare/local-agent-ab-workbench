@@ -1,40 +1,51 @@
-"""Run any command-line agent once per task.
+"""Run any command-line agent once per task: locally, in Docker, or in a Kubernetes pod.
 
-``variant.command`` is split into arguments (never passed through a shell), then these
-placeholders are substituted inside each argument:
+The command comes from a harness profile (``variant.harness``: pi, openclaw, hermes, or your
+own YAML file) or from ``variant.command``. Placeholders are filled per task run; see
+``agent_ab.schemas.harness.PLACEHOLDERS``. Paths are the ones the agent sees, so in a
+container ``{workspace}`` is ``/workspace``.
 
-    {model}               effective model name (variant model_override, else the prompt's)
-    {provider}            effective model provider
-    {workspace}           absolute path of the task workspace (also the working directory)
-    {system_prompt_file}  file holding the rendered system + developer messages
-    {user_prompt_file}    file holding the rendered user messages
-
-If the command uses neither prompt-file placeholder, the user prompt is sent on stdin.
-Set ``variant.metadata.trace_ingest: pi_json`` (with ``--mode json`` in the command) to turn
-pi's event stream into model-call and tool-call spans.
+Commands are never passed through a shell. If the command uses no prompt-file placeholder,
+the user prompt is sent on stdin.
 """
 
 from __future__ import annotations
 
-import contextlib
+import json
 import os
 import queue
 import shlex
 import shutil
-import signal
 import subprocess
 import threading
 import time
 
+from agent_ab.runner.adapters.agent_events import make_ingestor
 from agent_ab.runner.adapters.base import AdapterContext, AdapterOutcome
-from agent_ab.runner.adapters.pi_events import PiEventIngestor
+from agent_ab.runner.sandbox import SandboxError, open_sandbox
+from agent_ab.schemas.harness import (
+    SPLICE_EXTRA_ARGS,
+    SPLICE_TOOL_ARGS,
+    HarnessOptions,
+    HarnessProfile,
+    ResolvedTools,
+    format_tools,
+)
 from agent_ab.telemetry.recorder import redact
+from agent_ab.telemetry.schemas import SpanKind
 
-PLACEHOLDERS = ("model", "provider", "workspace", "system_prompt_file", "user_prompt_file")
+_FILE_PLACEHOLDERS = ("{system_prompt_file}", "{user_prompt_file}", "{prompt_file}")
 _STDOUT_KEEP = 200_000
+_DEFAULT_ENDPOINTS = {"ollama": "http://localhost:11434"}
 
 
-def build_argv(command: str, values: dict[str, str]) -> list[str]:
+def fill(arg: str, values: dict[str, str]) -> str:
+    for key, value in values.items():
+        arg = arg.replace("{" + key + "}", value)
+    return arg
+
+
+def split_command(command: str) -> list[str]:
     argv = shlex.split(command, posix=os.name != "nt")
     if not argv:
         raise ValueError("command is empty")
@@ -42,9 +53,14 @@ def build_argv(command: str, values: dict[str, str]) -> list[str]:
     for arg in argv:
         if os.name == "nt" and len(arg) >= 2 and arg[0] == arg[-1] and arg[0] in "\"'":
             arg = arg[1:-1]
-        for key, value in values.items():
-            arg = arg.replace("{" + key + "}", value)
         out.append(arg)
+    return out
+
+
+def build_argv(command: str, values: dict[str, str]) -> list[str]:
+    """Split ``command``, fill placeholders and resolve the executable on PATH."""
+
+    out = [fill(arg, values) for arg in split_command(command)]
     exe = shutil.which(out[0])
     if exe is None:
         raise FileNotFoundError(f"agent executable not found on PATH: {out[0]}")
@@ -52,76 +68,193 @@ def build_argv(command: str, values: dict[str, str]) -> list[str]:
     return out
 
 
-def _kill_tree(proc: subprocess.Popen) -> None:
-    if proc.poll() is not None:
-        return
-    if os.name == "nt":
-        subprocess.run(
-            ["taskkill", "/T", "/F", "/PID", str(proc.pid)],
-            capture_output=True,
-            check=False,
-        )
-    else:
-        with contextlib.suppress(ProcessLookupError):
-            os.killpg(proc.pid, signal.SIGKILL)
+def command_template(
+    harness: HarnessProfile | None,
+    command: str | None,
+    options: HarnessOptions | None,
+    tools: ResolvedTools | None,
+) -> list[str]:
+    """The argument list before placeholders are filled (tool and extra args spliced in)."""
+
+    if harness is None:
+        return split_command(command or "")
+    tool_args: list[str] = []
+    spec = harness.tools
+    if spec is not None and tools is not None and tools.configured:
+        if tools.passed:
+            tool_args = list(spec.args)
+        elif tools.mode == "allow":
+            tool_args = list(spec.none_args)
+    extra_args = list(options.extra_args) if options else []
+    out: list[str] = []
+    spliced_tools = spliced_extra = False
+    for arg in harness.command:
+        if arg == SPLICE_TOOL_ARGS:
+            out += tool_args
+            spliced_tools = True
+        elif arg == SPLICE_EXTRA_ARGS:
+            out += extra_args
+            spliced_extra = True
+        else:
+            out.append(arg)
+    if not spliced_tools:
+        out += tool_args
+    if not spliced_extra:
+        out += extra_args
+    return out
+
+
+def default_endpoint(provider: str, endpoint: str | None) -> str:
+    return (endpoint or _DEFAULT_ENDPOINTS.get(provider, "")).rstrip("/")
+
+
+def preview_command(
+    harness: HarnessProfile | None,
+    command: str | None,
+    options: HarnessOptions | None,
+    tools: ResolvedTools | None,
+    model_name: str,
+    provider: str,
+    endpoint: str | None,
+) -> list[str]:
+    """The command a variant would run, with per-run paths shown as <name>."""
+
+    values = {
+        "model": model_name,
+        "provider": provider,
+        "endpoint": default_endpoint(provider, endpoint),
+        "tools": format_tools(tools.passed, harness.tools if harness else None) if tools else "",
+    }
+    for name in ("workspace", "state_dir", "system_prompt_file", "user_prompt_file",
+                 "prompt_file", "tools_json_file", "task_id"):
+        values[name] = f"<{name}>"
+    return [fill(a, values) for a in command_template(harness, command, options, tools)]
 
 
 class GenericCliAdapter:
     name = "generic_cli"
 
     def run(self, ctx: AdapterContext) -> AdapterOutcome:
-        command = ctx.variant.command or ""
+        variant = ctx.variant
+        harness = ctx.harness
+        options = variant.harness_options
+        tools = ctx.tools
         system_text = "\n\n".join(m.content for m in ctx.messages if m.role != "user")
         user_text = "\n\n".join(m.content for m in ctx.messages if m.role == "user")
-        system_file = ctx.scratch_dir / "system_prompt.md"
-        user_file = ctx.scratch_dir / "user_prompt.md"
-        system_file.write_text(system_text, encoding="utf-8")
-        user_file.write_text(user_text, encoding="utf-8")
+        files = {
+            "system_prompt_file": ("system_prompt.md", system_text),
+            "user_prompt_file": ("user_prompt.md", user_text),
+            "prompt_file": ("prompt.md", "\n\n".join(t for t in (system_text, user_text) if t)),
+            "tools_json_file": (
+                "tools.json",
+                json.dumps(list(tools.specs) if tools else [], indent=2),
+            ),
+        }
+        for name, content in files.values():
+            (ctx.scratch_dir / name).write_text(content, encoding="utf-8")
+        state_dir = ctx.scratch_dir / "state"
+        state_dir.mkdir(exist_ok=True)
+
+        sandbox = open_sandbox(
+            ctx.sandbox,
+            workspace=ctx.workspace,
+            scratch=ctx.scratch_dir,
+            base_dir=ctx.base_dir,
+            run_id=ctx.run_id,
+            task_id=ctx.task.id,
+            variant_id=ctx.variant_id,
+            max_seconds=ctx.limits.max_seconds_per_task,
+        )
+        ctx.session_span.attributes.update(sandbox.describe())
+        if harness is not None:
+            ctx.session_span.attributes["harness"] = harness.id
+        if tools is not None and tools.configured:
+            ctx.session_span.attributes["tools"] = list(tools.enabled)
+            ctx.session_span.attributes["tools_native"] = list(tools.passed)
+            if tools.dropped:
+                ctx.session_span.attributes["tools_not_mapped"] = list(tools.dropped)
+
+        provider = str(ctx.model.provider)
         values = {
             "model": ctx.model.name,
-            "provider": str(ctx.model.provider),
-            "workspace": str(ctx.workspace),
-            "system_prompt_file": str(system_file),
-            "user_prompt_file": str(user_file),
+            "provider": provider,
+            "endpoint": sandbox.endpoint(default_endpoint(provider, ctx.model.endpoint)),
+            "workspace": sandbox.agent_workspace,
+            "state_dir": sandbox.agent_path(state_dir),
+            "tools": format_tools(tools.passed, harness.tools if harness else None)
+            if tools
+            else "",
+            "task_id": ctx.task.id,
         }
+        for key, (name, _) in files.items():
+            values[key] = sandbox.agent_path(ctx.scratch_dir / name)
+
         try:
-            argv = build_argv(command, values)
-        except (FileNotFoundError, ValueError) as exc:
+            template = command_template(harness, variant.command, options, tools)
+            argv = sandbox.resolve_executable([fill(a, values) for a in template])
+            env = self._env(ctx, harness, values, sandbox)
+            ingestor = make_ingestor(self._output(ctx), ctx.recorder, ctx.session_span)
+        except (FileNotFoundError, ValueError, SandboxError, OSError) as exc:
             return AdapterOutcome(exit_code=None, error=str(exc))
-        uses_files = "{system_prompt_file}" in command or "{user_prompt_file}" in command
+        uses_files = any(p in arg for arg in template for p in _FILE_PLACEHOLDERS)
 
-        env = os.environ.copy()
-        for key, value in ctx.variant.env.items():
-            candidate = (ctx.base_dir / value).resolve()
-            env[key] = str(candidate) if candidate.exists() else value
-
-        ingest = ctx.variant.metadata.get("trace_ingest")
-        ingestor = (
-            PiEventIngestor(recorder=ctx.recorder, session=ctx.session_span)
-            if ingest == "pi_json"
-            else None
-        )
-
-        popen_kwargs: dict = {}
-        if os.name == "nt":
-            popen_kwargs["creationflags"] = subprocess.CREATE_NEW_PROCESS_GROUP
-        else:
-            popen_kwargs["start_new_session"] = True
-        proc = subprocess.Popen(
-            argv,
-            cwd=ctx.workspace,
-            env=env,
-            stdin=subprocess.DEVNULL if uses_files else subprocess.PIPE,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            **popen_kwargs,
-        )
-        if not uses_files and proc.stdin is not None:
+        outcome: AdapterOutcome | None = None
+        try:
+            if sandbox.kind == "local":
+                sandbox.prepare(env)
+            else:
+                with ctx.recorder.span(f"sandbox_setup: {sandbox.kind}", SpanKind.OTHER) as setup:
+                    setup.attributes.update(sandbox.describe())
+                    try:
+                        sandbox.prepare(env)
+                    except SandboxError as exc:
+                        setup.fail(str(exc))
+                        outcome = AdapterOutcome(
+                            exit_code=None, error=str(exc), argv=[redact(a) for a in argv]
+                        )
+            if outcome is None:
+                outcome = self._execute(ctx, sandbox, argv, env, user_text, uses_files, ingestor)
+        finally:
             try:
-                proc.stdin.write(user_text)
+                sandbox.finish(failed=outcome is None or bool(outcome.error))
+            except (SandboxError, OSError) as exc:
+                message = f"could not copy the workspace back from the sandbox: {exc}"
+                if outcome is None:
+                    outcome = AdapterOutcome(exit_code=None, error=message)
+                else:
+                    outcome.error = outcome.error or message
+        return outcome
+
+    @staticmethod
+    def _output(ctx: AdapterContext) -> str | None:
+        options = ctx.variant.harness_options
+        if options is not None and options.output:
+            return str(options.output)
+        if ctx.harness is not None:
+            return str(ctx.harness.output)
+        return ctx.variant.metadata.get("trace_ingest")
+
+    @staticmethod
+    def _env(ctx: AdapterContext, harness, values: dict[str, str], sandbox) -> dict[str, str]:
+        env: dict[str, str] = {}
+        if harness is not None:
+            env.update({k: fill(v, values) for k, v in harness.env.items()})
+        for index, (key, raw) in enumerate(ctx.variant.env.items()):
+            value = fill(raw, values)
+            candidate = (ctx.base_dir / value).resolve() if value else None
+            if candidate is not None and candidate.exists():
+                value = sandbox.stage(candidate, f"{index}-{key.lower()}")
+            env[key] = value
+        env["AGENT_AB_WORKSPACE"] = values["workspace"]
+        env["AGENT_AB_TOOLS_FILE"] = values["tools_json_file"]
+        return env
+
+    def _execute(self, ctx, sandbox, argv, env, user_text, uses_files, ingestor) -> AdapterOutcome:
+        proc = sandbox.start(argv, env, stdin=not uses_files)
+        if proc.stdin is not None:
+            try:
+                if not uses_files:
+                    proc.stdin.write(user_text)
                 proc.stdin.close()
             except OSError:
                 pass
@@ -151,12 +284,12 @@ class GenericCliAdapter:
         while True:
             if ctx.cancel.is_set():
                 cancelled = True
-                _kill_tree(proc)
+                sandbox.stop(proc)
                 break
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 timed_out = True
-                _kill_tree(proc)
+                sandbox.stop(proc)
                 break
             try:
                 line = lines.get(timeout=min(0.25, remaining))
@@ -173,7 +306,7 @@ class GenericCliAdapter:
         try:
             exit_code: int | None = proc.wait(timeout=10)
         except subprocess.TimeoutExpired:
-            _kill_tree(proc)
+            sandbox.stop(proc)
             exit_code = None
         stderr_thread.join(timeout=2)
         if ingestor is not None:
@@ -198,6 +331,8 @@ class GenericCliAdapter:
         elif exit_code not in (0, None):
             tail = stderr.strip().splitlines()[-1:] or ["(no stderr)"]
             error = f"exit code {exit_code}: {tail[0][:300]}"
+        elif getattr(ingestor, "error", None):
+            error = f"agent reported an error: {str(ingestor.error)[:300]}"
         return AdapterOutcome(
             exit_code=None if timed_out or cancelled else exit_code,
             timed_out=timed_out,

@@ -1,0 +1,50 @@
+name: pi_docker_ab_v1
+description: >-
+  The pi A/B from pi_smoke.yaml, with every task run in a fresh Docker container
+  (docker build -t agent-ab/pi:0.74.2 docker/pi). The model stays on the host's Ollama,
+  reached through host.docker.internal.
+offline: true
+seed: 7
+repetitions: 1
+randomize_order: false
+baseline:
+  primary_variant: A
+  candidate_variant: B
+sandbox:
+  type: docker
+  image: agent-ab/pi:0.74.2
+  network: bridge            # use an internal network to cut internet access, see README
+  cpus: 2
+  memory: 4g
+  pids_limit: 512
+agents:
+  A:
+    label: pi_baseline_prompt
+    harness: pi
+    prompt_object: ../prompts/baseline_openclaw.yaml
+    model_override: {provider: ollama, name: "gemma4:e4b"}
+    tool_policy_override:
+      allow_tools: [shell, edit_file]
+    env:
+      PI_CODING_AGENT_DIR: ../integrations/pi/agent-container   # copied into the container
+  B:
+    label: pi_candidate_prompt
+    harness: pi
+    prompt_object: ../prompts/candidate_playground.yaml
+    model_override: {provider: ollama, name: "gemma4:e4b"}
+    tool_policy_override:
+      allow_tools: [shell, edit_file]
+      block_tools: [browser_localhost]
+    env:
+      PI_CODING_AGENT_DIR: ../integrations/pi/agent-container
+taskpack: ../taskpacks/desktop_basics/tasks.yaml
+limits:
+  max_seconds_per_task: 300
+  max_parallelism: 1
+  allow_network: false
+metrics:
+  primary: task_success
+  secondary: [validator_pass_rate, tool_success, latency_ms, step_count, token_count, safety_violation_count]
+  required_gates:
+    task_success: 0.85
+tags: [pi, docker]

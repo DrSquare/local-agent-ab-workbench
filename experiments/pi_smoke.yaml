@@ -1,7 +1,8 @@
 name: pi_smoke_ab_v1
 description: >-
-  A/B of the baseline and candidate prompt objects with the pi coding agent (pi --mode json)
-  on a local Ollama model. pi's JSON event stream becomes model-call and tool-call spans.
+  A/B of the baseline and candidate prompt objects with the pi coding agent on a local Ollama
+  model, through the built-in pi harness profile. Tools come from the prompt objects, mapped
+  to pi's own names; pi's JSON event stream becomes model-call and tool-call spans.
 offline: true
 seed: 7
 repetitions: 1
@@ -12,34 +13,31 @@ baseline:
 agents:
   A:
     label: pi_baseline_prompt
-    adapter: generic_cli
+    harness: pi                 # built-in profile: src/agent_ab/harnesses/pi.yaml
     prompt_object: ../prompts/baseline_openclaw.yaml
-    command: >-
-      pi --mode json -p --no-session --offline --no-context-files --no-skills --no-extensions
-      --provider ollama --model {model} --tools read,bash,edit,write
-      --append-system-prompt {system_prompt_file} @{user_prompt_file}
     model_override:
       provider: ollama
       name: gemma4:e4b
+    # The prompt object enables list_files, read_file and write_file (pi: ls, read, write)
+    # and disables shell. These tasks move and delete files, so turn shell back on here.
+    tool_policy_override:
+      allow_tools: [shell, edit_file]
     env:
       PI_CODING_AGENT_DIR: ../integrations/pi/agent
-    metadata:
-      trace_ingest: pi_json
   B:
     label: pi_candidate_prompt
-    adapter: generic_cli
+    harness: pi                 # built-in profile: src/agent_ab/harnesses/pi.yaml
     prompt_object: ../prompts/candidate_playground.yaml
-    command: >-
-      pi --mode json -p --no-session --offline --no-context-files --no-skills --no-extensions
-      --provider ollama --model {model} --tools read,bash,edit,write
-      --append-system-prompt {system_prompt_file} @{user_prompt_file}
     model_override:
       provider: ollama
       name: gemma4:e4b
+    # Same tools as A. The candidate prompt also enables browser_localhost, which pi does
+    # not have, so it is blocked here rather than silently ignored.
+    tool_policy_override:
+      allow_tools: [shell, edit_file]
+      block_tools: [browser_localhost]
     env:
       PI_CODING_AGENT_DIR: ../integrations/pi/agent
-    metadata:
-      trace_ingest: pi_json
 taskpack: ../taskpacks/desktop_basics/tasks.yaml
 limits:
   max_seconds_per_task: 300

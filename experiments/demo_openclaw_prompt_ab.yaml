@@ -12,12 +12,12 @@ agents:
     label: baseline
     adapter: openclaw_cli
     prompt_object: ../prompts/baseline_openclaw.yaml
-    command: openclaw run --config configs/baseline.yaml
+    harness: openclaw     # built-in profile: openclaw agent exec --json
   B:
     label: candidate_playground
     adapter: openclaw_cli
     prompt_object: ../prompts/candidate_playground.yaml
-    command: openclaw run --config configs/candidate.yaml
+    harness: openclaw     # built-in profile: openclaw agent exec --json
 taskpack: ../taskpacks/desktop_basics/tasks.yaml
 limits:
   max_seconds_per_task: 180

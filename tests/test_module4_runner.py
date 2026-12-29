@@ -74,8 +74,8 @@ def test_validator_fails_when_path_escapes_workspace(workspace: Path) -> None:
 
 
 def test_unknown_adapter_is_reported() -> None:
-    with pytest.raises(AdapterNotAvailable, match="openclaw_cli"):
-        get_adapter("openclaw_cli")
+    with pytest.raises(AdapterNotAvailable, match="openclaw_gateway"):
+        get_adapter("openclaw_gateway")
 
 
 def test_build_argv_substitutes_placeholders() -> None:

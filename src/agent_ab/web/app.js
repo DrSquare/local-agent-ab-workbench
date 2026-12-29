@@ -65,6 +65,16 @@ function metricFormat(name, unit) {
 }
 
 function badge(text, kind) { return h("span", { class: `badge ${kind || text}` }, text); }
+
+// Experiment card: which agent a variant runs (harness or adapter), where, and with which tools.
+function agentCell(v) {
+  if (!v.runnable) return h("span", { class: "muted", title: "No runner implementation yet" }, `${v.adapter} (not runnable)`);
+  const name = v.harness || v.adapter;
+  const where = v.sandbox && v.sandbox !== "local" ? badge(v.sandbox, "info") : null;
+  const tools = v.tools ? h("div", { class: "muted small mono", title: v.tools_mode === "deny" ? "Tools switched off" : "Tools passed to the agent" },
+    `${v.tools_mode === "deny" ? "deny " : ""}${v.tools.join(",") || "no tools"}`) : null;
+  return h("div", {}, h("span", {}, name, " "), where, tools);
+}
 function statusBadge(status) { return badge(status, status); }
 function successBadge(ok) { return ok ? badge("pass", "ok") : badge("fail", "error"); }
 
@@ -164,12 +174,12 @@ async function renderExperiments() {
         h("div", { class: "row" }, exp.tags.map((t) => badge(t, "neutral")))),
       exp.description ? h("div", {}, exp.description) : null,
       h("div", { class: "table-wrap" }, h("table", {},
-        h("thead", {}, h("tr", {}, h("th", {}, "Variant"), h("th", {}, "Adapter"), h("th", {}, "Prompt object"), h("th", {}, "Model"))),
+        h("thead", {}, h("tr", {}, h("th", {}, "Variant"), h("th", {}, "Agent"), h("th", {}, "Prompt object"), h("th", {}, "Model"))),
         h("tbody", {}, exp.variants.map((v) => h("tr", {},
           h("td", {}, h("strong", {}, v.id), " ", h("span", { class: "muted" }, v.label),
             v.id === exp.baseline.primary_variant ? h("span", {}, " ", badge("baseline", "neutral")) : null,
             v.id === exp.baseline.candidate_variant ? h("span", {}, " ", badge("candidate", "info")) : null),
-          h("td", {}, v.runnable ? v.adapter : h("span", { class: "muted", title: "No runner implementation yet" }, `${v.adapter} (not runnable)`)),
+          h("td", {}, agentCell(v)),
           h("td", { class: "mono" }, v.prompt_object),
           h("td", { class: "mono" }, v.model)))))),
       exp.evaluators && exp.evaluators.length ? h("div", { class: "row", style: { flexWrap: "wrap", gap: "6px" } },
@@ -570,8 +580,13 @@ function spanDetail(s, t0, trace) {
     out.push(section("Workspace", h("dl", { class: "kv" }, h("dt", {}, "Fixture"), h("dd", { class: "mono" }, d.fixture), h("dt", {}, "Path"), h("dd", { class: "mono" }, d.workspace_path))));
     out.push(section(`Initial files (${d.files.length})`, jsonBlock(d.files.join("\n") || "(empty)")));
   } else if (d.type === "agent_session") {
+    const a = s.attributes || {};
+    const where = a.sandbox === "docker" ? `docker · ${a.image || ""}` : a.sandbox === "kubernetes" ? `kubernetes · ${a.namespace || ""}/${a.pod || ""}` : (a.sandbox || "local");
     out.push(section("Session", h("dl", { class: "kv" },
-      h("dt", {}, "Adapter"), h("dd", {}, d.adapter), h("dt", {}, "Model"), h("dd", {}, `${d.provider || ""}/${d.model || ""}`),
+      h("dt", {}, "Adapter"), h("dd", {}, a.harness ? `${d.adapter} · harness ${a.harness}` : d.adapter),
+      h("dt", {}, "Runs in"), h("dd", { class: "mono" }, where),
+      a.tools ? h("dt", {}, "Tools") : null, a.tools ? h("dd", { class: "mono" }, `${a.tools.join(", ")}${a.tools_native ? `  →  ${a.tools_native.join(",") || "none"}` : ""}`) : null,
+      h("dt", {}, "Model"), h("dd", {}, `${d.provider || ""}/${d.model || ""}`),
       h("dt", {}, "Exit code"), h("dd", {}, d.exit_code ?? "—"), h("dt", {}, "Timed out"), h("dd", {}, d.timed_out ? "yes" : "no"))));
     if (d.argv && d.argv.length) out.push(section("Command", jsonBlock(d.argv.join(" "))));
     out.push(section("Final output", jsonBlock(d.output_preview || "(none)")));
@@ -825,8 +840,8 @@ async function renderPlayground(params) {
   drawMessages();
   markChanged();
   drawViews();
-  const adapterNote = variant.adapter === "generic_cli"
-    ? "This variant runs a real CLI agent. Model changes reach it through {model} in the command; generation parameters are recorded but the agent may ignore them."
+  const adapterNote = variant.adapter === "generic_cli" || variant.adapter === "openclaw_cli"
+    ? `This variant runs a real CLI agent${variant.harness ? ` (${variant.harness} harness)` : ""}${variant.sandbox && variant.sandbox !== "local" ? ` in a ${variant.sandbox} sandbox` : ""}. Model changes reach it through {model} in the command; tool policy edits change the tools it is given. Generation parameters are recorded but the agent may ignore them.`
     : variant.adapter === "mock" ? "Mock adapter: outcomes are deterministic per prompt, model, and parameters, so edits change results reproducibly." : "";
 
   fill(app, 
