@@ -73,7 +73,8 @@ def test_docker_runs_the_agent_offline_and_records_the_image(tmp_path: Path) -> 
     assert result.task_success, result.error  # renamed in the container, copied back
     assert session.attributes["network"] == "agent-ab-offline"
     assert session.attributes["network_internal"] is True
-    assert session.attributes["image_digest"].startswith("sha256:")  # a local build: no repo
+    # An image id (sha256:...) or, with the containerd image store, name@sha256:...
+    assert "sha256:" in session.attributes["image_digest"]
 
 
 @needs_docker
