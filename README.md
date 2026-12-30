@@ -105,6 +105,23 @@ against stand-in programs, because neither agent was installed. See
 [docs/HARNESSES.md](docs/HARNESSES.md) for the tool rules, placeholders and writing your own
 profile.
 
+Before a run, `agent-ab doctor <experiment>` checks each variant:
+
+- the agent executable, and its version against the profile's `verified:` note;
+- for Docker: the daemon, the image, the offline network and the model container;
+- for Kubernetes: the context, the namespace, and the permissions to create, exec into and
+  delete pods;
+- whether the model endpoint answers. It sends a plain GET to the endpoint's URL, never a
+  prompt.
+
+It exits with code 1 if any check fails.
+
+Every run records which agent build ran. The profile's `version_command` (for example
+`pi --version`) runs once per variant per run, on the host or inside the Docker image. Its
+first line goes into `run.json` under `metadata.agents` and into each trace as
+`agent_version`. Docker and Kubernetes traces also record the image digest the agent ran in,
+as `image_digest` on the agent session span.
+
 ## Isolation: Docker and Kubernetes (Azure AKS)
 
 `sandbox:` (per experiment or per variant) runs each task's agent in a fresh Docker container,

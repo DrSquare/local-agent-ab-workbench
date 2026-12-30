@@ -18,6 +18,7 @@ from typing import Any
 
 from agent_ab.config import resolve_variant_harnesses, validate_experiment_bundle
 from agent_ab.runner.adapters import AdapterContext, AdapterOutcome, get_adapter
+from agent_ab.runner.agent_info import client_env, probe_version, verified_mismatch
 from agent_ab.runner.clock import RunClock
 from agent_ab.runner.evaluators import EvalContext, EvaluatorSuite
 from agent_ab.runner.metrics import summarize
@@ -145,6 +146,8 @@ class ExperimentRunner:
         # workers: one the run abandoned never writes into the run folder afterwards
         # (which the user may already have deleted).
         self._artifacts_lock = threading.Lock()
+        # variant -> {"agent_version": ...} or {"agent_version_error": ...}, set by run()
+        self._agent_versions: dict[str, dict[str, str]] = {}
         tracing = experiment.tracing
         self.policy = CapturePolicy(
             max_preview_chars=tracing.max_preview_chars,
@@ -235,6 +238,10 @@ class ExperimentRunner:
         workers = max(1, min(self.experiment.limits.max_parallelism, len(jobs)))
         try:
             self.evaluators.prepare()
+            agents = self._probe_agents(list(info.variants), cancel)
+            if agents:
+                info.metadata = {**info.metadata, "agents": agents}
+                self.store.save_run(info)
             # Up to max_parallelism task runs at once. Each has its own workspace, recorder
             # and clock; results are stored and reported here, on this thread, in the order
             # they finish.
@@ -354,6 +361,40 @@ class ExperimentRunner:
         self.store.save_summary(summary)
         return info, summary
 
+    def _probe_agents(
+        self, variant_ids: list[str], cancel: threading.Event
+    ) -> dict[str, dict[str, Any]]:
+        """Run each CLI variant's version_command once; record what came back."""
+
+        agents: dict[str, dict[str, Any]] = {}
+        for vid in variant_ids:
+            if cancel.is_set():
+                break
+            profile = self.harnesses.get(vid)
+            variant = self.experiment.agents[vid]
+            if variant.adapter == "mock" or profile is None:
+                continue
+            sandbox = self.experiment.sandbox_for(vid)
+            probed = probe_version(
+                profile, sandbox, env=client_env(sandbox, variant.env), cancel=cancel
+            )
+            if probed is None:
+                continue
+            entry: dict[str, Any] = {"harness": profile.id, **probed.as_dict()}
+            if profile.verified:
+                entry["verified"] = profile.verified
+            if probed.version:
+                mismatch = verified_mismatch(profile, probed.version)
+                if mismatch:
+                    entry["warning"] = mismatch
+            agents[vid] = entry
+            self._agent_versions[vid] = (
+                {"agent_version": probed.version}
+                if probed.version
+                else {"agent_version_error": probed.error or "unknown"}
+            )
+        return agents
+
     def _cleaning_up(self, threads: list[threading.Thread]) -> bool:
         """Whether a live worker is still inside an adapter (and may own a sandbox)."""
         with self._in_adapter_lock:
@@ -402,6 +443,7 @@ class ExperimentRunner:
                 "task_query": job.task.query,
                 "sandbox": sandbox_kind(sandbox) if variant.adapter != "mock" else "in_process",
                 **({"harness": harness.id} if harness else {}),
+                **self._agent_versions.get(job.variant_id, {}),
             }
         )
         temp_root = Path(tempfile.mkdtemp(prefix="agentab_"))

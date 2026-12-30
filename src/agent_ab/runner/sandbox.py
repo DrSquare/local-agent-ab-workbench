@@ -23,6 +23,8 @@ import shutil
 import signal
 import subprocess
 import tarfile
+import threading
+import time
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit, urlunsplit
@@ -173,6 +175,9 @@ class _ContainerPaths:
             shutil.copy2(host_path, target)
         return self.agent_path(target)
 
+    # The image the agent actually ran in (an image id or repo digest), once known.
+    image_digest: str | None = None
+
     def resolve_executable(self, argv: list[str]) -> list[str]:
         return argv  # looked up inside the image
 
@@ -199,6 +204,9 @@ class DockerRunSandbox(_ContainerPaths):
         self.internal = offline and self.network != "none"
         self.name = f"agentab-{secrets.token_hex(6)}"
         self._docker: list[str] | None = None
+        self._image_id: str | None = None
+        # Set by the adapter before prepare(): a cancel stops a slow image pull.
+        self.cancel: threading.Event | None = None
         # One environment for every docker call, so DOCKER_HOST / DOCKER_CONTEXT set in env
         # make setup, run, kill and rm all talk to the same daemon.
         self._client_env: dict[str, str] = {**os.environ, **config.env}
@@ -218,6 +226,7 @@ class DockerRunSandbox(_ContainerPaths):
         self._docker = _command_prefix(self.config.executable, "docker")
         if self.internal:
             self._ensure_internal_network()
+        self._resolve_image()
 
     def _docker_cmd(self, *args: str) -> subprocess.CompletedProcess:
         return subprocess.run(
@@ -281,7 +290,11 @@ class DockerRunSandbox(_ContainerPaths):
     def command(self, argv: list[str], env: dict[str, str]) -> list[str]:
         c = self.config
         cmd = [*(self._docker or [c.executable]), "run", "--rm", "-i", "--name", self.name]
-        cmd += ["--network", self.network, "--pull", c.pull]
+        # Run the image id resolved in prepare(), so the build recorded is the one that ran
+        # even if the tag moves meanwhile; it is local by then, so never pull.
+        image = self._image_id or c.image
+        pull = "never" if self._image_id or c.pull == "never" else "missing"
+        cmd += ["--network", self.network, "--pull", pull]
         if c.host_alias and not self.internal and self.network not in {"none", "host"}:
             cmd += ["--add-host", f"{c.host_alias}:host-gateway"]
         cmd += ["-v", f"{self.workspace.resolve()}:{AGENT_WORKSPACE}"]
@@ -306,7 +319,7 @@ class DockerRunSandbox(_ContainerPaths):
             cmd += ["--user", c.user]
         if c.read_only_root:
             cmd += ["--read-only", "--tmpfs", "/tmp"]
-        cmd += [*c.extra_args, c.image, *argv]
+        cmd += [*c.extra_args, image, *argv]
         return cmd
 
     def start(self, argv: list[str], env: dict[str, str], stdin: bool) -> subprocess.Popen:
@@ -321,6 +334,84 @@ class DockerRunSandbox(_ContainerPaths):
     def finish(self, failed: bool) -> None:
         if self._docker:
             self._docker_cmd("rm", "-f", self.name)
+
+    def _inspect_image(self) -> tuple[str, list[str]] | None:
+        """(image id, repo digests) of the local image, or None if it isn't local."""
+
+        done = self._docker_cmd(
+            "image", "inspect", "--format", "{{.Id}} {{json .RepoDigests}}", self.config.image
+        )
+        if done.returncode != 0 or not done.stdout.strip():
+            return None
+        image_id, _, repo = done.stdout.strip().partition(" ")
+        try:
+            digests = json.loads(repo) if repo else []
+        except ValueError:
+            digests = []
+        if not isinstance(digests, list):
+            digests = []
+        return image_id, [d for d in digests if isinstance(d, str)]
+
+    def _platform(self) -> str | None:
+        """A --platform in extra_args, or DOCKER_DEFAULT_PLATFORM: the pull must use it."""
+
+        args = self.config.extra_args
+        for i, arg in enumerate(args):
+            if arg == "--platform" and i + 1 < len(args):
+                return args[i + 1]
+            if arg.startswith("--platform="):
+                return arg.split("=", 1)[1]
+        return self._client_env.get("DOCKER_DEFAULT_PLATFORM") or None
+
+    def _pull(self, platform: str | None) -> None:
+        argv = [*(self._docker or []), "pull", *(["--platform", platform] if platform else [])]
+        proc = subprocess.Popen(
+            [*argv, self.config.image],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            stdin=subprocess.DEVNULL,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            env=self._client_env,
+            **_popen_group_kwargs(),
+        )
+        deadline = time.monotonic() + 900
+        while True:
+            try:
+                out, err = proc.communicate(timeout=0.5)
+                break
+            except subprocess.TimeoutExpired:
+                cancelled = self.cancel is not None and self.cancel.is_set()
+                if cancelled or time.monotonic() > deadline:
+                    kill_tree(proc)
+                    with contextlib.suppress(subprocess.TimeoutExpired):
+                        proc.communicate(timeout=5)
+                    what = "cancelled" if cancelled else "timed out"
+                    raise SandboxError(f"docker pull {self.config.image} {what}") from None
+        if proc.returncode != 0:
+            detail = (err or out).strip()[-300:]
+            raise SandboxError(f"docker pull {self.config.image} failed: {detail}")
+
+    def _resolve_image(self) -> None:
+        """Pull as `pull:` says, then pin the run to the image id and note its digest.
+
+        With a --platform in extra_args the run keeps the tag (and that flag), since a
+        tag can hold several platforms and the id read here is only one of them.
+        """
+
+        c = self.config
+        platform = self._platform()
+        found = None if c.pull == "always" else self._inspect_image()
+        if found is None and c.pull != "never":
+            self._pull(platform)
+            found = self._inspect_image()
+        if found is None:
+            raise SandboxError(f"image {c.image} is not present (pull: {c.pull})")
+        image_id, digests = found
+        self.image_digest = digests[0] if digests else image_id
+        if platform is None:
+            self._image_id = image_id
 
     def describe(self) -> dict[str, Any]:
         return {
@@ -508,6 +599,18 @@ class KubernetesPodSandbox(_ContainerPaths):
             ["wait", "--for=condition=Ready", f"pod/{self.name}", f"--timeout={timeout}s"],
             timeout=timeout + 30,
         )
+        with contextlib.suppress(SandboxError):
+            image_id = self._kubectl_run(
+                [
+                    "get",
+                    "pod",
+                    self.name,
+                    "-o",
+                    'jsonpath={.status.containerStatuses[?(@.name=="agent")].imageID}',
+                ],
+                timeout=30,
+            )
+            self.image_digest = image_id.decode("utf-8", "replace").strip() or None
         for host_dir, target in ((self.workspace, AGENT_WORKSPACE), (self.scratch, AGENT_SCRATCH)):
             self._kubectl_run(
                 ["exec", "-i", self.name, "-c", "agent", "--", "tar", "-xf", "-", "-C", target],

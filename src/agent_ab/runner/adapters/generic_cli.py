@@ -212,6 +212,7 @@ class GenericCliAdapter:
         uses_files = any(p in arg for arg in template for p in _FILE_PLACEHOLDERS)
 
         outcome: AdapterOutcome | None = None
+        sandbox.cancel = ctx.cancel  # lets a slow setup step (an image pull) stop early
         try:
             if sandbox.kind == "local":
                 sandbox.prepare(env)
@@ -239,6 +240,9 @@ class GenericCliAdapter:
                     outcome = AdapterOutcome(exit_code=None, error=message)
                 else:
                     outcome.error = outcome.error or message
+            digest = getattr(sandbox, "image_digest", None)
+            if digest:
+                ctx.session_span.attributes["image_digest"] = digest
         return outcome
 
     @staticmethod

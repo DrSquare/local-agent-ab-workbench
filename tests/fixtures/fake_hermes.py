@@ -7,6 +7,9 @@ import sys
 from pathlib import Path
 
 args = sys.argv[1:]
+if args == ["--version"]:
+    print(os.environ.get("FAKE_HERMES_VERSION", "Hermes Agent v0.9.1"))
+    sys.exit(0)
 prompt = Path(args[args.index("--query-file") + 1]).read_text(encoding="utf-8")
 toolsets = args[args.index("--toolsets") + 1].split(",") if "--toolsets" in args else []
 model = args[args.index("--model") + 1]

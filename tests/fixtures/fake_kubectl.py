@@ -36,6 +36,24 @@ if verb == "apply":
     sys.exit(0)
 if verb == "wait":
     sys.exit(0)
+if args[:2] == ["config", "current-context"]:
+    print("kind-kind")
+    sys.exit(0)
+if args[:2] == ["get", "namespace"]:
+    print(f"namespace/{args[2]}")
+    sys.exit(0)
+if args[:2] == ["auth", "can-i"]:
+    denied = os.environ.get("FAKE_K8S_DENY", "").split(",")
+    sub = next((a.split("=", 1)[1] for a in args if a.startswith("--subresource=")), None)
+    resource = f"{args[3]}/{sub}" if sub else args[3]
+    if resource in denied or args[2] in denied:  # a resource (pods/exec), or a verb
+        print("no")
+        sys.exit(1)
+    print("yes")
+    sys.exit(0)
+if verb == "get":  # the agent container's image id
+    print("registry.example/agent@sha256:" + "ef" * 32, end="")
+    sys.exit(0)
 if verb == "delete":
     shutil.rmtree(pod_dir(args[2]), ignore_errors=True)
     (root / "deleted.txt").open("a").write(args[2] + "\n")

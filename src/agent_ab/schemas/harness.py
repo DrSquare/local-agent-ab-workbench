@@ -153,6 +153,22 @@ class HarnessProfile(StrictBaseModel):
     env: dict[str, str] = Field(default_factory=dict)
     tools: HarnessTools | None = None
     output: OutputFormat = OutputFormat.TEXT
+    version_command: list[str] | None = Field(
+        default=None,
+        min_length=1,
+        description="Argument list that prints the agent's version, e.g. [pi, --version]. "
+        "Run once per variant per run; the first line goes into run.json and the traces.",
+    )
+
+    @field_validator("version_command")
+    @classmethod
+    def version_command_is_literal(cls, value: list[str] | None) -> list[str] | None:
+        if value is not None:
+            if any(not item.strip() for item in value):
+                raise ValueError("version_command items must not be blank")
+            if any(_PLACEHOLDER_RE.search(item) for item in value):
+                raise ValueError("version_command takes no placeholders")
+        return value
 
     @field_validator("command", mode="before")
     @classmethod

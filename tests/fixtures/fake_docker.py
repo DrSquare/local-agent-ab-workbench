@@ -24,6 +24,7 @@ VALUED = {
     "--pids-limit",
     "--user",
     "--tmpfs",
+    "--platform",
 }
 args = sys.argv[1:]
 with open(os.environ["FAKE_DOCKER_LOG"], "a", encoding="utf-8") as log:
@@ -31,6 +32,28 @@ with open(os.environ["FAKE_DOCKER_LOG"], "a", encoding="utf-8") as log:
 with open(os.environ["FAKE_DOCKER_LOG"] + ".hosts", "a", encoding="utf-8") as hosts:
     hosts.write(os.environ.get("DOCKER_HOST", "") + "\n")
 if args[0] in {"kill", "rm"}:
+    sys.exit(0)
+if args[0] == "pull":
+    if os.environ.get("FAKE_DOCKER_SLOW_PULL"):
+        import time
+
+        time.sleep(60)
+    if os.environ.get("FAKE_DOCKER_NO_IMAGE"):  # the pull brings the image in
+        os.environ.pop("FAKE_DOCKER_NO_IMAGE")
+        open(os.environ["FAKE_DOCKER_LOG"] + ".pulled", "w").close()
+    sys.exit(0)
+if args[0] == "version":
+    print("27.0.0")
+    sys.exit(0)
+if args[0] == "inspect":  # a container's state
+    print(os.environ.get("FAKE_DOCKER_RUNNING", "true"))
+    sys.exit(0)
+pulled = os.path.exists(os.environ["FAKE_DOCKER_LOG"] + ".pulled")
+if args[:2] == ["image", "inspect"] and os.environ.get("FAKE_DOCKER_NO_IMAGE") and not pulled:
+    print(f"Error: No such image: {args[-1]}", file=sys.stderr)
+    sys.exit(1)
+if args[:2] == ["image", "inspect"]:  # image id and repo digests
+    print("sha256:" + "ab" * 32 + " " + json.dumps(["example/agent@sha256:" + "cd" * 32]))
     sys.exit(0)
 if args[0] == "network":
     state_file = os.environ["FAKE_DOCKER_LOG"] + ".networks.json"

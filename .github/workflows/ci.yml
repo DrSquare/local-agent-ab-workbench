@@ -47,3 +47,31 @@ jobs:
           for f in experiments/*.yaml; do agent-ab validate-experiment "$f"; done
           agent-ab validate-taskpack taskpacks/desktop_basics/tasks.yaml
           agent-ab harnesses
+
+  sandboxes:
+    # Real Docker and a real kind cluster, with the stand-in agent in an image (review M6, L6).
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+      - run: python -m pip install -e ".[dev]"
+      - name: Build the agent image
+        run: docker build -t agent-ab-fake-agent:ci -f tests/fixtures/Dockerfile.fake-agent tests/fixtures
+      - name: Docker sandbox
+        env:
+          AGENT_AB_REAL_DOCKER: "1"
+        run: python -m pytest -q --timeout=300 tests/test_real_sandboxes.py -k "docker or offline"
+      - uses: helm/kind-action@v1
+        with:
+          cluster_name: agent-ab
+      - name: Load the image and make the namespace
+        run: |
+          kind load docker-image agent-ab-fake-agent:ci --name agent-ab
+          kubectl create namespace agent-eval
+      - name: Kubernetes sandbox
+        env:
+          AGENT_AB_REAL_KIND: "1"
+        run: python -m pytest -q --timeout=300 tests/test_real_sandboxes.py -k "kind or pod"

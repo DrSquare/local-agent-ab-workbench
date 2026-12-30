@@ -168,10 +168,22 @@ sandbox:
 - **Workbench access.** The workbench uses your kube context. The Role in `agent-eval.yaml`
   is the minimum it needs: create, get, watch and delete pods, and create pods/exec.
 
-### Not verified here
+### What is tested where
 
-`docker`, `kubectl` and `az` were not installed on the development machine, so both
-sandboxes are tested against stand-in `docker` and `kubectl` programs. They check the
-commands sent, the path mapping, the copy in and out, and cleanup. Before a long
-experiment, run one task on your own Docker host and cluster:
+Unit tests run both sandboxes against stand-in `docker` and `kubectl` programs. They check
+the commands sent, the path mapping, the copy in and out, and cleanup.
+
+The CI `sandboxes` job also runs `tests/test_real_sandboxes.py` against real Docker and a
+`kind` cluster. It uses the stand-in agent in a small image
+(`tests/fixtures/Dockerfile.fake-agent`) and checks five things:
+
+- a task run in each sandbox;
+- that an offline container can't reach the internet;
+- the image digest in the trace;
+- the timeout path (the agent is killed, the workspace copied back, the container or pod
+  removed);
+- `agent-ab doctor`.
+
+AKS itself (Azure CNI, Kata isolation, ACR pulls) is not tested. Before a long experiment,
+run `agent-ab doctor` and one task on your own host and cluster:
 `agent-ab run experiments/pi_docker.yaml -v A -t rename_todo`.

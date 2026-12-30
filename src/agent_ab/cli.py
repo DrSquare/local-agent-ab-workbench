@@ -273,6 +273,36 @@ def harnesses_command(
     console.print(table)
 
 
+@app.command("doctor")
+def doctor_command(
+    path: Annotated[Path, typer.Argument(help="Path to experiment YAML.")],
+) -> None:
+    """Check that each variant's agent, sandbox and model endpoint are ready to run."""
+
+    from agent_ab.runner.doctor import diagnose
+
+    try:
+        checks = diagnose(path)
+    except ConfigLoadError as exc:
+        failure("Doctor", str(exc))
+        raise typer.Exit(code=1) from exc
+    table = data_table(f"Doctor: {path}", ["Variant", "Check", "Status", "Detail"], wide="Detail")
+    styles = {"ok": "ok", "warn": "warn", "fail": "error"}
+    for check in checks:
+        table.add_row(
+            Text(check.variant, style="accent"),
+            check.name,
+            Text(check.status.upper(), style=styles[check.status]),
+            Text(check.detail),
+        )
+    console.print(table)
+    failed = sum(c.status == "fail" for c in checks)
+    warned = sum(c.status == "warn" for c in checks)
+    console.print(Text(f"{failed} failed, {warned} warnings, {len(checks)} checks"))
+    if failed:
+        raise typer.Exit(code=1)
+
+
 @app.command("render-prompt")
 def render_prompt_command(
     path: Annotated[Path, typer.Argument(help="Path to PromptObject YAML.")],

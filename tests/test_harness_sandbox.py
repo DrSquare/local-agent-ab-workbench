@@ -485,7 +485,8 @@ def test_docker_sandbox_runs_agent_in_container(
     assert "--add-host" not in run  # an internal network has no route to the host
     assert any(v.endswith(":/workspace") for v in run)
     assert run[run.index("--memory") + 1] == "2g"
-    image_at = run.index("agent-ab/pi:test")
+    assert run[run.index("--pull") + 1] == "never"  # pinned to the id resolved in setup
+    image_at = run.index("sha256:" + "ab" * 32)  # the image id, not the tag
     assert run[image_at + 1 :][-1] == "/agentab/user_prompt.md"  # container path, not host
     env_keys = {run[i + 1] for i, a in enumerate(run[:image_at]) if a == "-e"}
     assert {"AGENT_CONFIG_DIR", "PLAIN", "FROM_SANDBOX", "AGENT_AB_WORKSPACE"} <= env_keys
@@ -494,6 +495,7 @@ def test_docker_sandbox_runs_agent_in_container(
 
     session = trace.spans_of_kind(SpanKind.AGENT_SESSION)[0]
     assert session.attributes["sandbox"] == "docker"
+    assert session.attributes["image_digest"] == "example/agent@sha256:" + "cd" * 32
     assert trace.attributes["sandbox"] == "docker"
     staged = Path(trace.attributes["artifacts_dir"]) / "logs" / "mounts" / "0-agent_config_dir"
     assert (staged / "models.json").is_file()  # host dir copied in, not mounted from host
@@ -534,7 +536,9 @@ def test_kubernetes_sandbox_runs_agent_in_a_pod(
     verbs = [c[4] for c in calls]
     assert verbs[:2] == ["apply", "wait"] and verbs[-1] == "delete"
 
-    pod_name = trace.spans_of_kind(SpanKind.AGENT_SESSION)[0].attributes["pod"]
+    session = trace.spans_of_kind(SpanKind.AGENT_SESSION)[0]
+    assert session.attributes["image_digest"] == "registry.example/agent@sha256:" + "ef" * 32
+    pod_name = session.attributes["pod"]
     assert (k8s_root / "deleted.txt").read_text().split() == [pod_name]
     setup = [s for s in trace.spans if s.name == "sandbox_setup: kubernetes"]
     assert setup and setup[0].status == "ok"
@@ -683,7 +687,7 @@ def test_online_docker_defaults_to_bridge_with_a_host_alias(
     assert result.task_success, result.error
     calls = _docker_calls(docker_log)
     assert not any(c[0] == "network" for c in calls)
-    run = calls[0]
+    run = next(c for c in calls if c[0] == "run")
     assert run[run.index("--network") + 1] == "bridge"
     assert "host.docker.internal:host-gateway" in run
     assert run[run.index("--endpoint") + 1] == "http://host.docker.internal:11434"
@@ -738,8 +742,13 @@ def test_every_docker_call_uses_the_same_daemon(tmp_path: Path, docker_log: Path
     assert result.task_success, result.error
     calls = _docker_calls(docker_log)
     hosts = Path(f"{docker_log}.hosts").read_text(encoding="utf-8").splitlines()
-    assert [c[0] for c in calls] == ["network", "network", "network", "network", "run", "rm"]
-    assert set(hosts) == {"tcp://variant:2375"}  # inspect, create, connect, run and rm
+    assert [c[0] for c in calls] == [
+        *["network"] * 4,
+        "image",  # image inspect: pin the run to the image id, read its digest
+        "run",
+        "rm",
+    ]
+    assert set(hosts) == {"tcp://variant:2375"}  # network, run, digest and rm calls
 
 
 # --- workbench tool names in traces ------------------------------------------------------
@@ -1157,3 +1166,197 @@ def test_an_abandoned_task_run_writes_no_artifacts_after_the_run_ends(
     late[0].join(10)
     assert not late[0].is_alive()
     assert not (store.run_dir(info.run_id) / "workspaces").exists()
+
+
+# --- which agent build ran (version_command, image digests) ------------------------------
+
+
+def test_runs_record_the_agent_version_from_the_harness_profile(
+    tmp_path: Path, bin_dir: Path
+) -> None:
+    _shim(bin_dir, "hermes", FIXTURES / "fake_hermes.py")
+    path = _experiment(
+        tmp_path,
+        {
+            "harness": "hermes",
+            "model_override": {"provider": "ollama", "name": "qwen3:8b"},
+            "tool_policy_override": {"allow_tools": ["shell"]},
+        },
+    )
+    result, trace, store = _run(path, tmp_path)
+    assert result.task_success, result.error
+    assert trace.attributes["agent_version"] == "Hermes Agent v0.9.1"
+    (info,) = store.list_runs()
+    agent = info.metadata["agents"]["A"]
+    assert agent["harness"] == "hermes" and agent["version"] == "Hermes Agent v0.9.1"
+    assert "verified" in agent and "warning" not in agent  # hermes's note names no version
+
+
+def test_a_missing_agent_records_why_its_version_is_unknown(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("PATH", str(tmp_path))  # no hermes here, even if one is installed
+    path = _experiment(
+        tmp_path,
+        {"harness": "hermes", "model_override": {"provider": "ollama", "name": "qwen3:8b"}},
+    )
+    store = TraceStore(tmp_path / "runs")
+    info, _ = ExperimentRunner(path, store).run(variants=["A"], task_ids=["rename_todo"])
+    assert info.metadata["agents"]["A"]["error"] == "not found on PATH: hermes"
+    (result,) = store.list_results(info.run_id)
+    trace = store.get_trace(result.trace_id)
+    assert trace.attributes["agent_version_error"] == "not found on PATH: hermes"
+
+
+def test_a_version_other_than_the_verified_one_is_flagged() -> None:
+    from agent_ab.runner.agent_info import verified_mismatch
+
+    pi = load_harness("pi", ROOT)  # verified: pi 0.74.2 ...
+    assert verified_mismatch(pi, "0.74.2") is None
+    assert verified_mismatch(pi, "pi 0.80.1") == (
+        "pi profile was verified against 0.74.2; this is 0.80.1"
+    )
+    assert verified_mismatch(pi, "dev build") is None  # nothing to compare
+
+
+def test_docker_variants_read_the_version_inside_their_image(bin_dir: Path) -> None:
+    from agent_ab.runner.agent_info import version_argv
+    from agent_ab.schemas.sandbox import DockerSandbox
+
+    _shim(bin_dir, "docker", FIXTURES / "fake_docker.py")
+    argv = version_argv(load_harness("pi", ROOT), DockerSandbox(image="agent-ab/pi:test"))
+    assert argv[1:] == [
+        *["run", "--rm", "--network", "none", "--pull", "missing"],
+        *["--label", "app=agent-ab-workbench", "agent-ab/pi:test", "pi", "--version"],
+    ]
+
+
+def test_version_command_takes_literal_arguments_only() -> None:
+    with pytest.raises(ValidationError, match="takes no placeholders"):
+        HarnessProfile(id="x", command=["agent"], version_command=["agent", "{model}"])
+    with pytest.raises(ValidationError, match="must not be blank"):
+        HarnessProfile(id="x", command=["agent"], version_command=["agent", " "])
+    with pytest.raises(ValidationError):
+        HarnessProfile(id="x", command=["agent"], version_command=[])
+
+
+def test_docker_setup_respects_pull_never_for_a_missing_image(
+    tmp_path: Path, docker_log: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("FAKE_DOCKER_NO_IMAGE", "1")
+    path = _experiment(
+        tmp_path,
+        ENDPOINT_AGENT,
+        sandbox={"type": "docker", "image": "agent", "pull": "never"},
+        offline=False,
+    )
+    result, _, _ = _run(path, tmp_path)
+    assert result.error == "image agent is not present (pull: never)"
+    assert not any(c[0] in {"pull", "run"} for c in _docker_calls(docker_log))
+
+
+def test_a_version_probe_stops_on_cancel(tmp_path: Path) -> None:
+    import threading
+    import time
+
+    from agent_ab.runner.agent_info import probe_version
+
+    profile = HarnessProfile(
+        id="slow",
+        command=["slow"],
+        version_command=[sys.executable, "-c", "import time; time.sleep(30)"],
+    )
+    cancel = threading.Event()
+    threading.Timer(0.3, cancel.set).start()
+    began = time.monotonic()
+    probed = probe_version(profile, None, cancel=cancel)
+    assert probed is not None and probed.error == "cancelled"
+    assert time.monotonic() - began < 10
+
+
+def test_a_docker_version_probe_uses_the_variants_daemon(docker_log: Path) -> None:
+    from agent_ab.runner.agent_info import client_env, probe_version
+    from agent_ab.schemas.sandbox import DockerSandbox
+
+    sandbox = DockerSandbox(image="agent")
+    env = client_env(sandbox, {"DOCKER_HOST": "tcp://variant:2375", "HOME_DIR": "{state_dir}"})
+    assert "HOME_DIR" not in env  # per-task-run values are left out
+    probe_version(load_harness("pi", ROOT), sandbox, env=env)
+    hosts = Path(f"{docker_log}.hosts").read_text(encoding="utf-8").splitlines()
+    assert hosts == ["tcp://variant:2375"]
+
+
+def test_a_platform_in_extra_args_reaches_the_pull_and_the_run_keeps_the_tag(
+    tmp_path: Path, docker_log: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("FAKE_DOCKER_NO_IMAGE", "1")
+    path = _experiment(
+        tmp_path,
+        ENDPOINT_AGENT,
+        sandbox={"type": "docker", "image": "agent", "extra_args": ["--platform", "linux/amd64"]},
+        offline=False,
+    )
+    result, _, _ = _run(path, tmp_path)
+    assert result.task_success, result.error
+    calls = _docker_calls(docker_log)
+    assert ["pull", "--platform", "linux/amd64", "agent"] in calls
+    run = next(c for c in calls if c[0] == "run")
+    assert "agent" in run and run[run.index("--pull") + 1] == "missing"
+
+
+def test_a_slow_image_pull_stops_on_cancel(
+    tmp_path: Path, docker_log: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import threading
+    import time
+
+    monkeypatch.setenv("FAKE_DOCKER_NO_IMAGE", "1")
+    monkeypatch.setenv("FAKE_DOCKER_SLOW_PULL", "1")
+    path = _experiment(
+        tmp_path,
+        ENDPOINT_AGENT,
+        sandbox={"type": "docker", "image": "agent"},
+        offline=False,
+    )
+    cancel = threading.Event()
+    threading.Timer(1.0, cancel.set).start()
+    began = time.monotonic()
+    store = TraceStore(tmp_path / "runs")
+    info, _ = ExperimentRunner(path, store).run(
+        variants=["A"], task_ids=["rename_todo"], cancel=cancel
+    )
+    assert time.monotonic() - began < 20
+    assert info.status == "cancelled"
+    (result,) = store.list_results(info.run_id)
+    assert result.error == "docker pull agent cancelled"
+
+
+def test_pull_never_holds_when_a_platform_keeps_the_tag(tmp_path: Path, docker_log: Path) -> None:
+    path = _experiment(
+        tmp_path,
+        ENDPOINT_AGENT,
+        sandbox={
+            "type": "docker",
+            "image": "agent",
+            "pull": "never",
+            "extra_args": ["--platform", "linux/amd64"],
+        },
+        offline=False,
+    )
+    result, _, _ = _run(path, tmp_path)
+    assert result.task_success, result.error
+    run = next(c for c in _docker_calls(docker_log) if c[0] == "run")
+    assert run[run.index("--pull") + 1] == "never"
+
+
+def test_docker_default_platform_also_keeps_the_tag(
+    tmp_path: Path, docker_log: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("DOCKER_DEFAULT_PLATFORM", "linux/arm64")
+    path = _experiment(
+        tmp_path, ENDPOINT_AGENT, sandbox={"type": "docker", "image": "agent"}, offline=False
+    )
+    result, _, _ = _run(path, tmp_path)
+    assert result.task_success, result.error
+    run = next(c for c in _docker_calls(docker_log) if c[0] == "run")
+    assert "agent" in run and not any(a.startswith("sha256:") for a in run)

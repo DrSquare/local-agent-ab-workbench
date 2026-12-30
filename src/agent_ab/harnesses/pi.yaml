@@ -36,3 +36,5 @@ tools:
     shell: bash
   native: [read, bash, edit, write, grep, find, ls]
 output: pi_json
+# Printed by `agent-ab doctor` and recorded in run.json and on each agent session span.
+version_command: [pi, --version]

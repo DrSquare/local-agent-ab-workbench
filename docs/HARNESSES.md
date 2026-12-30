@@ -134,7 +134,12 @@ tools:
   unmapped: error             # or drop, or pass
   # trace_names: {sh: shell}  # names in the agent's events -> workbench names, if not map's
 output: text                  # pi_json, hermes_stream_json, openclaw_json
+version_command: [my-agent, --version]  # recorded in run.json and traces; no placeholders
 ```
+
+`agent-ab doctor` warns when the version printed names a different version number from the
+`verified:` note. The `--version` flags of Hermes and OpenClaw are assumed, not checked
+against their docs. If one fails, the run records the error and carries on.
 
 Placeholders:
 
