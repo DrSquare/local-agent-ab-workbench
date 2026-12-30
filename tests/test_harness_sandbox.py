@@ -825,3 +825,335 @@ def test_permission_lists_keep_exact_native_names() -> None:
     assert _call_name(click, listed) == "browser"
     assert _call_name(click, frozenset()) == "browser"
     assert _call_name(ToolCallDetail(tool_name="custom"), frozenset()) == "custom"
+
+
+# --- limits enforced while the agent runs ----------------------------------------------
+
+
+def _mock_experiment(tmp_path: Path, **limits) -> Path:
+    return _experiment(
+        tmp_path,
+        {"adapter": "mock"},
+        taskpack=str(ROOT / "taskpacks" / "desktop_mock" / "tasks.yaml"),
+        limits={"max_seconds_per_task": 60, **limits},
+    )
+
+
+def test_mock_agent_stops_at_max_steps(tmp_path: Path) -> None:
+    path = _mock_experiment(tmp_path, max_steps_per_task=2)
+    store = TraceStore(tmp_path / "runs")
+    info, _ = ExperimentRunner(path, store).run(variants=["A"], task_ids=["rename_todo"])
+    result = store.list_results(info.run_id)[0]
+    trace = store.get_trace(result.trace_id)
+    assert result.task_success is False
+    assert result.error == "stopped: more than 2 steps (limits.max_steps_per_task)"
+    assert result.step_count == 2  # the third step never started
+    open_turns = [s for s in trace.spans if s.name.startswith("turn") and s.status != "ok"]
+    assert [s.status for s in open_turns] == ["error"]  # interrupted turn closed and marked
+    assert trace.spans_of_kind(SpanKind.AGENT_SESSION)[0].attributes["step_limited"] is True
+
+
+def test_cli_agent_is_stopped_once_its_events_pass_max_steps(tmp_path: Path, bin_dir: Path) -> None:
+    _shim(bin_dir, "hermes", FIXTURES / "fake_hermes.py")
+    path = _experiment(
+        tmp_path,
+        {
+            "harness": "hermes",
+            "model_override": {"provider": "ollama", "name": "qwen3:8b"},
+            "tool_policy_override": {"allow_tools": ["shell"]},
+        },
+        limits={"max_seconds_per_task": 60, "max_steps_per_task": 1},
+    )
+    result, trace, _ = _run(path, tmp_path)
+    assert result.task_success is False
+    assert "more than 1 steps" in result.error
+    assert trace.spans_of_kind(SpanKind.AGENT_SESSION)[0].attributes["step_limited"] is True
+
+
+@pytest.mark.parametrize(("parallelism", "met"), [(2, True), (1, False)])
+def test_task_runs_overlap_up_to_max_parallelism(
+    tmp_path: Path, parallelism: int, met: bool
+) -> None:
+    meeting = tmp_path / "meeting"
+    wait_seconds = 15 if met else 1
+    path = _experiment(
+        tmp_path,
+        {
+            "adapter": "generic_cli",
+            "command": f'"{sys.executable}" "{FIXTURES / "rendezvous.py"}" "{meeting}" 2 '
+            f"{wait_seconds}",
+        },
+        limits={"max_seconds_per_task": 60, "max_parallelism": parallelism},
+    )
+    store = TraceStore(tmp_path / "runs")
+    info, _ = ExperimentRunner(path, store).run()  # A and B: two task runs
+    results = store.list_results(info.run_id)
+    assert info.status == "completed" and info.metadata["completed_task_runs"] == 2
+    assert {r.variant for r in results} == {"A", "B"}
+    outputs = sorted(r.final_output for r in results)
+    # Run one after the other, the first agent waits alone; the second finds its marker.
+    assert outputs == (["met", "met"] if met else ["alone", "met"])
+
+
+def test_an_error_while_collecting_results_cancels_the_other_task_runs(tmp_path: Path) -> None:
+    import threading
+
+    path = _mock_experiment(tmp_path, max_parallelism=2)
+    cancel = threading.Event()
+
+    def broken_progress(*_):
+        raise RuntimeError("progress sink failed")
+
+    store = TraceStore(tmp_path / "runs")
+    with pytest.raises(RuntimeError, match="progress sink failed"):
+        ExperimentRunner(path, store).run(cancel=cancel, on_progress=broken_progress)
+    assert cancel.is_set()  # running task runs were told to stop
+    (info,) = store.list_runs()
+    assert info.status == "failed"
+
+
+def test_a_task_run_that_ignores_cancel_does_not_hold_the_runner(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import threading
+    import time
+
+    from agent_ab.runner import core
+
+    path = _mock_experiment(tmp_path, max_parallelism=2)
+    release = threading.Event()
+    stuck: list[threading.Thread] = []
+
+    def execute(self, job, run_id, **kwargs):
+        if job.variant_id == "A":
+            time.sleep(0.2)
+            raise RuntimeError("task A failed")
+        stuck.append(threading.current_thread())
+        release.wait(30)  # like an evaluator blocked in a call that never checks cancel
+        raise RuntimeError("released")
+
+    monkeypatch.setattr(core, "STOP_GRACE_SECONDS", 0.2)
+    monkeypatch.setattr(core.ExperimentRunner, "execute", execute)
+    began = time.monotonic()
+    try:
+        with pytest.raises(RuntimeError, match="task A failed"):
+            ExperimentRunner(path, TraceStore(tmp_path / "runs")).run()
+        assert time.monotonic() - began < 10
+        # Still blocked, but a daemon thread: it can't keep the process from exiting.
+        assert stuck and stuck[0].is_alive() and stuck[0].daemon
+    finally:
+        release.set()
+
+
+def test_a_cancel_from_progress_stops_before_the_next_task_run(tmp_path: Path) -> None:
+    import threading
+
+    path = _mock_experiment(tmp_path, max_parallelism=1)
+    cancel = threading.Event()
+    store = TraceStore(tmp_path / "runs")
+    info, _ = ExperimentRunner(path, store).run(cancel=cancel, on_progress=lambda *_: cancel.set())
+    assert info.status == "cancelled"
+    assert len(store.list_results(info.run_id)) == 1  # the second task run never started
+
+
+def test_a_cancel_does_not_wait_forever_for_a_stuck_task_run(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import threading
+    import time
+
+    from agent_ab.runner import core
+
+    path = _mock_experiment(tmp_path, max_parallelism=2)
+    release, cancel = threading.Event(), threading.Event()
+
+    def execute(self, job, run_id, **kwargs):
+        cancel.set()  # the user presses Cancel while this evaluator is stuck
+        release.wait(30)
+        raise RuntimeError("released")
+
+    monkeypatch.setattr(core, "STOP_GRACE_SECONDS", 0.2)
+    monkeypatch.setattr(core.ExperimentRunner, "execute", execute)
+    began = time.monotonic()
+    try:
+        info, _ = ExperimentRunner(path, TraceStore(tmp_path / "runs")).run(cancel=cancel)
+        assert info.status == "cancelled"
+        assert time.monotonic() - began < 10
+    finally:
+        release.set()
+
+
+def test_a_worker_that_fails_to_start_cancels_the_others(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import threading
+
+    from agent_ab.runner import core
+
+    class FlakyThread(threading.Thread):
+        started = 0
+
+        def start(self) -> None:
+            FlakyThread.started += 1
+            if FlakyThread.started == 2:
+                raise RuntimeError("can't start new thread")
+            super().start()
+
+    monkeypatch.setattr(core.threading, "Thread", FlakyThread)
+    path = _mock_experiment(tmp_path, max_parallelism=2)
+    cancel = threading.Event()
+    with pytest.raises(RuntimeError, match="can't start new thread"):
+        ExperimentRunner(path, TraceStore(tmp_path / "runs")).run(cancel=cancel)
+    assert cancel.is_set()
+
+
+def test_a_cancel_during_sandbox_setup_skips_the_agent(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import threading
+
+    from agent_ab.runner import sandbox as sandbox_module
+
+    marker = tmp_path / "agent-started"
+    path = _experiment(
+        tmp_path,
+        {
+            "adapter": "generic_cli",
+            "command": f"\"{sys.executable}\" -c \"open(r'{marker}', 'w').close()\"",
+        },
+        limits={"max_seconds_per_task": 60, "max_parallelism": 1},
+    )
+    cancel = threading.Event()
+    real_prepare = sandbox_module.LocalSandbox.prepare
+
+    def slow_prepare(self, env):
+        real_prepare(self, env)
+        cancel.set()  # the user cancels while a container or pod is being set up
+
+    monkeypatch.setattr(sandbox_module.LocalSandbox, "prepare", slow_prepare)
+    store = TraceStore(tmp_path / "runs")
+    info, _ = ExperimentRunner(path, store).run(cancel=cancel)
+    assert info.status == "cancelled"
+    assert not marker.exists()
+    (result,) = store.list_results(info.run_id)
+    assert result.error == "cancelled"
+
+
+def test_a_cancelled_run_waits_for_adapters_to_clean_up(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import threading
+    import time
+
+    from agent_ab.runner import core
+    from agent_ab.runner.adapters import mock
+
+    path = _mock_experiment(tmp_path, max_parallelism=2)
+    cancel = threading.Event()
+    cleaned: list[str] = []
+    both_running = threading.Barrier(2, timeout=30)
+    real_run = mock.MockAdapter.run
+
+    def slow_teardown(self, ctx):
+        outcome = real_run(self, ctx)
+        both_running.wait()
+        cancel.set()
+        time.sleep(1.0)  # deleting a pod, past the grace period
+        cleaned.append(ctx.variant_id)
+        return outcome
+
+    monkeypatch.setattr(core, "STOP_GRACE_SECONDS", 0.2)
+    monkeypatch.setattr(mock.MockAdapter, "run", slow_teardown)
+    store = TraceStore(tmp_path / "runs")
+    info, _ = ExperimentRunner(path, store).run(cancel=cancel)
+    assert info.status == "cancelled"
+    assert len(cleaned) == 2  # both finished cleaning up before run() returned
+    assert len(store.list_results(info.run_id)) == 2  # and neither result was dropped
+
+
+def test_a_task_run_cancelled_before_its_adapter_never_enters_it(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import threading
+
+    from agent_ab.runner import core
+    from agent_ab.runner.adapters import mock
+
+    path = _mock_experiment(tmp_path, max_parallelism=1)
+    cancel = threading.Event()
+    entered: list[str] = []
+    real_get = core.get_adapter
+
+    def get_adapter_then_cancel(name):
+        cancel.set()  # e.g. while a large fixture was still being copied
+        return real_get(name)
+
+    monkeypatch.setattr(core, "get_adapter", get_adapter_then_cancel)
+    monkeypatch.setattr(mock.MockAdapter, "run", lambda self, ctx: entered.append("run"))
+    store = TraceStore(tmp_path / "runs")
+    info, _ = ExperimentRunner(path, store).run(cancel=cancel)
+    assert info.status == "cancelled" and entered == []
+    (result,) = store.list_results(info.run_id)
+    assert result.error == "cancelled"
+
+
+def test_an_agent_that_never_reads_a_large_prompt_still_times_out(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import dataclasses
+    import time
+
+    from agent_ab.runner.adapters import generic_cli
+    from agent_ab.schemas.prompt_object import PromptMessage
+
+    path = _experiment(
+        tmp_path,
+        {
+            "adapter": "generic_cli",
+            "command": f'"{sys.executable}" -c "import time; time.sleep(60)"',
+        },
+        limits={"max_seconds_per_task": 2},
+    )
+    real_run = generic_cli.GenericCliAdapter.run
+
+    def huge_prompt(self, ctx):
+        big = PromptMessage(role="user", content="x" * 4_000_000)  # far past a pipe buffer
+        return real_run(self, dataclasses.replace(ctx, messages=[*ctx.messages, big]))
+
+    monkeypatch.setattr(generic_cli.GenericCliAdapter, "run", huge_prompt)
+    began = time.monotonic()
+    result, _, _ = _run(path, tmp_path)
+    assert time.monotonic() - began < 30
+    assert result.error and "timed out" in result.error
+
+
+def test_an_abandoned_task_run_writes_no_artifacts_after_the_run_ends(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import threading
+
+    from agent_ab.runner import core
+
+    path = _mock_experiment(tmp_path, max_parallelism=1)
+    cancel, release, stuck = threading.Event(), threading.Event(), threading.Event()
+    late: list[threading.Thread] = []
+
+    real_validator = core.run_validator
+
+    def blocked_validator(*args, **kwargs):
+        if not late:
+            late.append(threading.current_thread())
+            cancel.set()  # the user cancels while a check after the agent hangs
+            stuck.set()
+            release.wait(30)
+        return real_validator(*args, **kwargs)
+
+    monkeypatch.setattr(core, "STOP_GRACE_SECONDS", 0.2)
+    monkeypatch.setattr(core, "run_validator", blocked_validator)
+    store = TraceStore(tmp_path / "runs")
+    info, _ = ExperimentRunner(path, store).run(cancel=cancel)
+    assert info.status == "cancelled" and stuck.is_set()
+    release.set()  # the judge returns after the run was given up on
+    late[0].join(10)
+    assert not late[0].is_alive()
+    assert not (store.run_dir(info.run_id) / "workspaces").exists()

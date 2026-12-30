@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
-from collections.abc import Iterable
+from collections.abc import AsyncIterator, Iterable
+from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any
 
@@ -164,7 +166,16 @@ def create_app(
     """The local API and GUI. ``token`` guards /api (a random one is made if omitted)."""
 
     wb = Workbench(Path(project_root), Path(runs_dir) if runs_dir else None)
-    app = FastAPI(title="Agent A/B Workbench", version="0.2.0", docs_url="/api/docs")
+
+    @asynccontextmanager
+    async def lifespan(_: FastAPI) -> AsyncIterator[None]:
+        yield
+        # Stop runs still going, so the server can exit instead of waiting for them.
+        await asyncio.to_thread(wb.runs.shutdown)
+
+    app = FastAPI(
+        title="Agent A/B Workbench", version="0.2.0", docs_url="/api/docs", lifespan=lifespan
+    )
     app.state.workbench = wb
     install_security(app, token or new_token(), allowed_hosts)
 

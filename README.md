@@ -54,6 +54,23 @@ Runs are stored under `runs/<run-id>/`: `run.json`, `traces.jsonl` (one trace pe
 `results.jsonl`, `summary.json`, and the final workspace of each task run under `workspaces/`.
 `runs/agent_ab.sqlite` is an index over those files and can be rebuilt at any time.
 
+The runner enforces two `limits:` while agents run:
+
+- **`max_parallelism` (default 1).** It runs that many task runs at once, each in its own
+  workspace. Keep it at 1 for one local model server, or raise it for Docker, Kubernetes or a
+  hosted model.
+- **`max_steps_per_task` (default 40).** A step is one model call or one tool call. The agent
+  is stopped as soon as its trace passes the limit, and the task run fails with "stopped: more
+  than N steps". This works for agents whose events the workbench reads (pi, Hermes, the
+  mock). An agent with plain text output can't be counted, so only `max_seconds_per_task`
+  applies to it.
+
+Cancelling a run (Ctrl+C, the GUI's Cancel button, or stopping `agent-ab serve`) stops the
+running agents and starts no new task runs. The runner waits for each agent to finish cleaning
+up its container or pod, then 10 more seconds for the checks that follow. A task run still
+stuck after that (a judge call that never returns, for example) is left behind. It keeps
+nothing, and it doesn't stop the process from exiting.
+
 Runnable adapters: `mock` (deterministic, offline), and `generic_cli` for any command-line agent.
 `openclaw_cli` is `generic_cli` with the OpenClaw harness. `openclaw_gateway` and `local_http`
 variants validate but do not run yet.

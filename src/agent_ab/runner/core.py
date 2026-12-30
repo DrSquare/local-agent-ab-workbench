@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+import queue
 import random
 import re
 import secrets
 import shutil
 import tempfile
 import threading
+import time
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -57,6 +59,8 @@ from agent_ab.telemetry.schemas import (
 from agent_ab.telemetry.store import TraceStore
 
 ProgressCallback = Callable[[int, int, TaskRunResult], None]
+# How long a failed or cancelled run waits for its other task runs to stop.
+STOP_GRACE_SECONDS = 10.0
 
 
 @dataclass(frozen=True)
@@ -132,6 +136,15 @@ class ExperimentRunner:
         self.base_dir = self.experiment_path.parent
         self.taskpack_dir = experiment.taskpack_path(self.base_dir).resolve().parent
         self.store = store
+        # Threads inside an adapter: they may own a container or pod, so a cancelled run
+        # waits for them to clean up (every sandbox command has its own timeout).
+        self._in_adapter: set[threading.Thread] = set()
+        self._in_adapter_lock = threading.Lock()
+        self._last_adapter_exit = 0.0
+        # Held while a task run copies its artifacts, and while a run gives up on its
+        # workers: one the run abandoned never writes into the run folder afterwards
+        # (which the user may already have deleted).
+        self._artifacts_lock = threading.Lock()
         tracing = experiment.tracing
         self.policy = CapturePolicy(
             max_preview_chars=tracing.max_preview_chars,
@@ -218,19 +231,116 @@ class ExperimentRunner:
         )
         self.store.save_run(info)
         results: list[TaskRunResult] = []
+        # No more threads than task runs: a filtered run of one task needs one.
+        workers = max(1, min(self.experiment.limits.max_parallelism, len(jobs)))
         try:
             self.evaluators.prepare()
-            for index, job in enumerate(jobs, start=1):
-                if cancel.is_set():
-                    info.status = RunStatus.CANCELLED
-                    break
-                trace, result = self.execute(job, info.run_id, overrides=overrides, cancel=cancel)
-                self.store.append(trace, result)
-                results.append(result)
-                info.metadata = {**info.metadata, "completed_task_runs": index}
-                self.store.save_run(info)
-                if on_progress:
-                    on_progress(index, len(jobs), result)
+            # Up to max_parallelism task runs at once. Each has its own workspace, recorder
+            # and clock; results are stored and reported here, on this thread, in the order
+            # they finish.
+            # Daemon threads rather than a ThreadPoolExecutor: the pool's workers are joined
+            # at interpreter exit, so one stuck in an evaluator would keep the CLI or the
+            # server from exiting after a cancel.
+            queued = iter(jobs)
+            take = threading.Lock()
+            # A worker takes a job only with a slot, and this thread gives the slot back
+            # after storing and reporting the result: a cancel from on_progress is seen
+            # before the next task run starts, as in a serial loop.
+            slots = threading.Semaphore(workers)
+            finished: queue.Queue[tuple[bool, Any]] = queue.Queue()
+            abandoned = threading.Event()  # set when this run stops waiting for workers
+
+            def abandon() -> None:
+                with self._artifacts_lock:
+                    abandoned.set()
+
+            def work() -> None:
+                while True:
+                    while not slots.acquire(timeout=0.2):
+                        if cancel.is_set():
+                            return
+                    if cancel.is_set():
+                        return
+                    with take:
+                        job = next(queued, None)
+                    if job is None:
+                        return
+                    try:
+                        item = self.execute(
+                            job,
+                            info.run_id,
+                            overrides=overrides,
+                            cancel=cancel,
+                            abandoned=abandoned,
+                        )
+                    except BaseException as exc:  # handed to the main thread
+                        finished.put((False, exc))
+                        return
+                    finished.put((True, item))
+
+            threads: list[threading.Thread] = []
+            stop_by: float | None = None  # set once cancelled: how long to wait for workers
+            try:
+                for n in range(workers):
+                    thread = threading.Thread(target=work, name=f"task-{n}", daemon=True)
+                    thread.start()
+                    threads.append(thread)
+
+                def collect(item: tuple[bool, Any]) -> None:
+                    ok, value = item
+                    if not ok:
+                        raise value
+                    trace, result = value
+                    self.store.append(trace, result)
+                    results.append(result)
+                    done = len(results)
+                    info.metadata = {**info.metadata, "completed_task_runs": done}
+                    self.store.save_run(info)
+                    if on_progress:
+                        on_progress(done, len(jobs), result)
+                    slots.release()
+
+                while True:
+                    # Once cancelled, wait while any worker is inside an adapter, then
+                    # the grace period more (from when the last one left) for it to
+                    # finish and hand in its result.
+                    if cancel.is_set():
+                        now = time.monotonic()
+                        if stop_by is None or self._cleaning_up(threads):
+                            stop_by = now + STOP_GRACE_SECONDS
+                        with self._in_adapter_lock:
+                            left = self._last_adapter_exit
+                        stop_by = max(stop_by, left + STOP_GRACE_SECONDS)
+                    if stop_by is not None and time.monotonic() > stop_by:
+                        # The rest are stuck past their agents (in evaluators). Keep the
+                        # results that are already in.
+                        abandon()
+                        while not finished.empty():
+                            collect(finished.get_nowait())
+                        break
+                    try:
+                        # Bounded, so Ctrl+C reaches this thread on Windows too.
+                        item = finished.get(timeout=0.2)
+                    except queue.Empty:
+                        if any(t.is_alive() for t in threads) or not finished.empty():
+                            continue
+                        break
+                    collect(item)
+            except BaseException:
+                # A failed task run, a store error, a worker that would not start or
+                # Ctrl+C: tell the task runs still going to stop, and give them a few
+                # seconds to clean up.
+                cancel.set()
+                deadline = time.monotonic() + STOP_GRACE_SECONDS
+                while any(t.is_alive() for t in threads) and (
+                    time.monotonic() < deadline or self._cleaning_up(threads)
+                ):
+                    time.sleep(0.05)
+                abandon()
+                raise
+            # A cancel during the last running tasks still counts: they stopped early.
+            if cancel.is_set():
+                info.status = RunStatus.CANCELLED
             else:
                 info.status = RunStatus.COMPLETED
         except Exception as exc:
@@ -244,6 +354,11 @@ class ExperimentRunner:
         self.store.save_summary(summary)
         return info, summary
 
+    def _cleaning_up(self, threads: list[threading.Thread]) -> bool:
+        """Whether a live worker is still inside an adapter (and may own a sandbox)."""
+        with self._in_adapter_lock:
+            return any(t.is_alive() and t in self._in_adapter for t in threads)
+
     def execute(
         self,
         job: TaskJob,
@@ -251,6 +366,7 @@ class ExperimentRunner:
         *,
         overrides: RunOverrides | None = None,
         cancel: threading.Event | None = None,
+        abandoned: threading.Event | None = None,
     ) -> tuple[Trace, TaskRunResult]:
         """Run one variant x task x repetition. Agent failures become results, not exceptions."""
 
@@ -355,13 +471,29 @@ class ExperimentRunner:
                             offline=self.experiment.offline,
                             sandbox=sandbox,
                         )
-                        outcome = adapter.run(ctx)
+                        with self._in_adapter_lock:
+                            self._in_adapter.add(threading.current_thread())
+                            # Checked under the lock: a run that stopped waiting for its
+                            # workers never sees one enter an adapter (and make a pod).
+                            cancelled_first = ctx.cancel.is_set()
+                        try:
+                            outcome = (
+                                AdapterOutcome(exit_code=None, error="cancelled", cancelled=True)
+                                if cancelled_first
+                                else adapter.run(ctx)
+                            )
+                        finally:
+                            with self._in_adapter_lock:
+                                self._in_adapter.discard(threading.current_thread())
+                                self._last_adapter_exit = time.monotonic()
                     except Exception as exc:  # adapter or render failure is a task failure
                         outcome = AdapterOutcome(
                             exit_code=None, error=f"{type(exc).__name__}: {exc}"
                         )
                     if outcome.error:
                         session.fail(outcome.error)
+                    if outcome.step_limited:
+                        session.attributes["step_limited"] = True
                     session.detail = AgentSessionDetail(
                         adapter=str(variant.adapter),
                         model=model.name,
@@ -466,17 +598,18 @@ class ExperimentRunner:
                 and all(c.outcome != ValidatorOutcome.FAIL for c in checks)
                 else self.experiment.artifacts.keep_failure_artifacts
             )
-            if keep:
-                dest = (
-                    self.store.run_dir(run_id)
-                    / "workspaces"
-                    / f"{job.variant_id}_{job.task.id}_r{job.repetition}_{recorder.trace_id[:6]}"
-                )
-                dest.parent.mkdir(parents=True, exist_ok=True)
-                if workspace.exists():
-                    shutil.copytree(workspace, dest / "workspace", dirs_exist_ok=True)
-                shutil.copytree(scratch, dest / "logs", dirs_exist_ok=True)
-                recorder.attributes["artifacts_dir"] = str(dest)
+            with self._artifacts_lock:
+                if keep and not (abandoned is not None and abandoned.is_set()):
+                    dest = (
+                        self.store.run_dir(run_id)
+                        / "workspaces"
+                        / f"{job.variant_id}_{job.task.id}_r{job.repetition}_{recorder.trace_id[:6]}"
+                    )
+                    dest.parent.mkdir(parents=True, exist_ok=True)
+                    if workspace.exists():
+                        shutil.copytree(workspace, dest / "workspace", dirs_exist_ok=True)
+                    shutil.copytree(scratch, dest / "logs", dirs_exist_ok=True)
+                    recorder.attributes["artifacts_dir"] = str(dest)
             shutil.rmtree(temp_root, ignore_errors=True)
 
         trace = recorder.build()

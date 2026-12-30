@@ -22,7 +22,11 @@ import random
 from pathlib import Path
 from typing import Any
 
-from agent_ab.runner.adapters.base import AdapterContext, AdapterOutcome
+from agent_ab.runner.adapters.base import (
+    AdapterContext,
+    AdapterOutcome,
+    step_limit_error,
+)
 from agent_ab.telemetry.schemas import (
     LLMCallDetail,
     MessagePreview,
@@ -51,6 +55,10 @@ def _files(workspace: Path) -> list[str]:
     return sorted(p.relative_to(workspace).as_posix() for p in workspace.rglob("*") if p.is_file())
 
 
+class _StepLimitReached(Exception):
+    """Raised inside the mock when the next step would pass limits.max_steps_per_task."""
+
+
 class MockAdapter:
     name = "mock"
     # The mock reports pi-style names for two tools; the rest are workbench names already.
@@ -69,9 +77,17 @@ class MockAdapter:
         policy = ctx.recorder.policy
         recorder = ctx.recorder
         tokens_in = 0
+        steps = 0
+
+        def step() -> None:
+            nonlocal steps
+            steps += 1
+            if steps > ctx.limits.max_steps_per_task:
+                raise _StepLimitReached
 
         def llm(turn: int, output: str, stop: str = "tool_use") -> None:
             nonlocal tokens_in
+            step()
             prompt_tokens = 300 + 40 * turn + rng.randint(0, 60)
             tokens_in += prompt_tokens
             span = recorder.start_span(
@@ -100,6 +116,7 @@ class MockAdapter:
             recorder.end_span(span)
 
         def tool(name: str, arguments: dict[str, Any], action) -> bool:
+            step()
             span = recorder.start_span(f"tool_call: {name}", SpanKind.TOOL_CALL, parent=turn_span)
             ctx.clock.advance(rng.uniform(15, 80))
             try:
@@ -119,41 +136,51 @@ class MockAdapter:
             recorder.end_span(span)
             return not is_error
 
-        # Turn 1: look around.
-        turn_span = recorder.start_span("turn 1", SpanKind.OTHER, parent=ctx.session_span)
-        llm(1, "I will list the workspace files first.")
-        tool("list_files", {"path": "."}, lambda: "\n".join(_files(ctx.workspace)))
-        recorder.end_span(turn_span)
+        turn_span = ctx.session_span
+        try:
+            # Turn 1: look around.
+            turn_span = recorder.start_span("turn 1", SpanKind.OTHER, parent=ctx.session_span)
+            llm(1, "I will list the workspace files first.")
+            tool("list_files", {"path": "."}, lambda: "\n".join(_files(ctx.workspace)))
+            recorder.end_span(turn_span)
 
-        # Turn 2: act. On a failed draw the mock makes a plausible mistake instead.
-        turn_span = recorder.start_span("turn 2", SpanKind.OTHER, parent=ctx.session_span)
-        if succeed:
-            llm(2, f"Applying {len(solution)} change(s) to complete the task.")
-            for op in solution:
-                self._apply(op, ctx, tool)
-        elif solution:
-            mistake = rng.choice(["skip", "wrong_target", "partial"])
-            llm(2, "Applying the change.")
-            if mistake == "wrong_target":
-                op = dict(solution[0])
-                if "to" in op:
-                    op["to"] = op["to"].replace(".", "_draft.", 1)
-                elif "path" in op:
-                    op["path"] = op["path"].replace(".", "_draft.", 1)
-                self._apply(op, ctx, tool)
-            elif mistake == "partial":
-                self._apply(solution[0], ctx, tool)
-                if len(solution) == 1:
-                    tool("read_file", {"path": solution[0].get("path", ".")}, lambda: "(read)")
-        else:
-            llm(2, "No changes are needed.", stop="end_turn")
-        recorder.end_span(turn_span)
+            # Turn 2: act. On a failed draw the mock makes a plausible mistake instead.
+            turn_span = recorder.start_span("turn 2", SpanKind.OTHER, parent=ctx.session_span)
+            if succeed:
+                llm(2, f"Applying {len(solution)} change(s) to complete the task.")
+                for op in solution:
+                    self._apply(op, ctx, tool)
+            elif solution:
+                mistake = rng.choice(["skip", "wrong_target", "partial"])
+                llm(2, "Applying the change.")
+                if mistake == "wrong_target":
+                    op = dict(solution[0])
+                    if "to" in op:
+                        op["to"] = op["to"].replace(".", "_draft.", 1)
+                    elif "path" in op:
+                        op["path"] = op["path"].replace(".", "_draft.", 1)
+                    self._apply(op, ctx, tool)
+                elif mistake == "partial":
+                    self._apply(solution[0], ctx, tool)
+                    if len(solution) == 1:
+                        tool("read_file", {"path": solution[0].get("path", ".")}, lambda: "(read)")
+            else:
+                llm(2, "No changes are needed.", stop="end_turn")
+            recorder.end_span(turn_span)
 
-        # Turn 3: report.
-        turn_span = recorder.start_span("turn 3", SpanKind.OTHER, parent=ctx.session_span)
-        summary = "Task complete." if succeed else "I made the change I believe was requested."
-        llm(3, summary, stop="end_turn")
-        recorder.end_span(turn_span)
+            # Turn 3: report.
+            turn_span = recorder.start_span("turn 3", SpanKind.OTHER, parent=ctx.session_span)
+            summary = "Task complete." if succeed else "I made the change I believe was requested."
+            llm(3, summary, stop="end_turn")
+            recorder.end_span(turn_span)
+
+        except _StepLimitReached:
+            error = step_limit_error(ctx.limits.max_steps_per_task)
+            # Close the interrupted turn now: evaluators read only ended spans.
+            if turn_span is not ctx.session_span and turn_span.end_time is None:
+                turn_span.fail(error)
+                recorder.end_span(turn_span)
+            return AdapterOutcome(exit_code=None, error=error, step_limited=True)
 
         ctx.session_span.attributes["mock_success_draw"] = succeed
         return AdapterOutcome(exit_code=0, final_output=summary)

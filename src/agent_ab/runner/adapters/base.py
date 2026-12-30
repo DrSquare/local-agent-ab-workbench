@@ -14,6 +14,18 @@ from agent_ab.schemas.harness import HarnessProfile, ResolvedTools
 from agent_ab.schemas.prompt_object import PromptMessage, PromptObject
 from agent_ab.schemas.task import TaskCase
 from agent_ab.telemetry.recorder import SpanHandle, TraceRecorder
+from agent_ab.telemetry.schemas import SpanKind
+
+# A step is one model call or one tool call, as in the step_count metric.
+STEP_KINDS = frozenset({SpanKind.LLM_CALL, SpanKind.TOOL_CALL})
+
+
+def count_steps(recorder: TraceRecorder) -> int:
+    return sum(1 for h in recorder.handles if h.kind in STEP_KINDS)
+
+
+def step_limit_error(limit: int) -> str:
+    return f"stopped: more than {limit} steps (limits.max_steps_per_task)"
 
 
 @dataclass
@@ -53,6 +65,7 @@ class AdapterOutcome:
     error: str | None = None
     argv: list[str] = field(default_factory=list)
     stderr: str | None = None
+    step_limited: bool = False
 
 
 class Adapter(Protocol):

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import shutil
+import threading
 from pathlib import Path
 
 import pytest
@@ -265,3 +266,27 @@ def test_cross_origin_writes_are_refused(project: Path) -> None:
     same = client.post("/api/runs", json=body, headers={"Origin": BASE})
     assert same.status_code == 202
     _wait(client, same.json()["run_id"])
+
+
+def test_stopping_the_server_cancels_runs_still_going(
+    project: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from agent_ab.runner import ExperimentRunner
+
+    started = threading.Event()
+    seen: list[bool] = []
+
+    def blocking_run(self, *args, cancel: threading.Event, **kwargs):
+        started.set()
+        seen.append(cancel.wait(30))  # an agent that runs until it is told to stop
+        return None, None
+
+    monkeypatch.setattr(ExperimentRunner, "run", blocking_run)
+    app = create_app(project, token=TOKEN)
+    runs = app.state.workbench.runs
+    with TestClient(app, base_url=BASE, headers=AUTH):
+        run_id = runs.start(project / "experiments" / "demo_mock_ab.yaml")
+        assert started.wait(10)
+    # Leaving the client runs the app's shutdown, which cancels and joins the run.
+    assert seen == [True]
+    assert not runs.is_active(run_id)
