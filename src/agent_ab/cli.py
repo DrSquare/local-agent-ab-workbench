@@ -392,19 +392,39 @@ def _print_summary(summary) -> None:
             else:
                 cells.append(f"{value:,.2f}")
         table.add_row(name, *cells)
+    labels = {"pass": "passed", "fail": "FAILED", "inconclusive": "INCONCLUSIVE"}
     gates = [
         "gates",
-        *("passed" if summary.variants[v].gates_passed else "FAILED" for v in variants),
+        *(
+            labels.get(
+                summary.variants[v].gates_status or "",
+                "passed" if summary.variants[v].gates_passed else "FAILED",
+            )
+            for v in variants
+        ),
     ]
     table.add_row(*gates)
     console.print(table)
+    for v in variants:
+        for gate in summary.variants[v].gates:
+            if gate.status == "inconclusive":
+                console.print(Text(f"{v} gate {gate.metric} inconclusive: {gate.reason}"))
     if summary.primary_delta is not None:
-        console.print(
-            Text(
-                f"{summary.primary_metric}: {summary.candidate_variant} - "
-                f"{summary.baseline_variant} = {summary.primary_delta:+.3f}"
-            )
+        line = (
+            f"{summary.primary_metric}: {summary.candidate_variant} - "
+            f"{summary.baseline_variant} = {summary.primary_delta:+.3f}"
         )
+        comparison = summary.comparisons.get(summary.primary_metric)
+        if comparison is not None and comparison.ci_low is not None:
+            confidence = summary.confidence or 0.95
+            line += (
+                f"  ({confidence:.0%} interval {comparison.ci_low:+.3f} to "
+                f"{comparison.ci_high:+.3f}, {comparison.method}"
+            )
+            if comparison.p_value is not None:
+                line += f", McNemar p={comparison.p_value:.3g}"
+            line += ")"
+        console.print(Text(line))
 
 
 @app.command("runs")

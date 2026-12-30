@@ -227,6 +227,8 @@ function primaryCells(summary) {
   ];
 }
 
+// p-values keep their size: 0.0000019 must not print as 0.00.
+function fmtP(p) { return p < 0.001 ? "<0.001" : Number(p.toPrecision(2)).toString(); }
 function signed(delta, f) { return `${delta > 0 ? "+" : delta < 0 ? "−" : "±"}${f(Math.abs(delta))}`; }
 function deltaClass(delta, direction) {
   if (!delta || direction === "observe") return "";
@@ -331,22 +333,38 @@ function summaryCard(summary, specs, variants) {
       return h("td", { class: "num", title }, m ? f(m.value) : "—", m && m.errors ? h("span", { class: "worse small" }, " !") : null);
     });
     let delta = null;
+    const cmp = compare && summary.comparisons ? summary.comparisons[name] : null;
     if (compare) {
       const b = summary.variants[base].metrics[name];
       const c = summary.variants[cand].metrics[name];
       if (b && c && b.value !== null && c.value !== null) delta = c.value - b.value;
     }
+    const interval = cmp && cmp.ci_low !== null && cmp.ci_low !== undefined
+      ? `${signed(cmp.ci_low, f)} to ${signed(cmp.ci_high, f)}` : "—";
+    const intervalTitle = cmp && cmp.method
+      ? `${cmp.method === "paired" ? `paired over ${cmp.n_pairs} task runs` : "unpaired groups"}${cmp.p_value !== null && cmp.p_value !== undefined ? `; McNemar p = ${fmtP(cmp.p_value)}` : ""}`
+      : "no interval: needs at least two task runs per variant";
     return h("tr", {},
       h("td", {}, name, name === summary.primary_metric ? h("span", {}, " ", badge("primary", "info")) : null),
       h("td", { class: "muted small" }, spec.direction || ""),
       cells,
-      compare ? h("td", { class: `num ${deltaClass(delta, spec.direction)}` }, delta === null ? "—" : signed(delta, f)) : null);
+      compare ? h("td", { class: `num ${deltaClass(delta, spec.direction)}` }, delta === null ? "—" : signed(delta, f)) : null,
+      compare ? h("td", { class: "num muted small", title: intervalTitle }, interval,
+        cmp && cmp.p_value !== null && cmp.p_value !== undefined ? ` · p ${fmtP(cmp.p_value)}` : "") : null);
   });
   const gates = shown.map((v) => {
     const vs = summary.variants[v];
     if (!vs || !vs.gates.length) return null;
-    return h("div", { class: "row" }, h("strong", {}, `${v} gates`), vs.gates_passed ? badge("all passed", "ok") : badge("failed", "error"),
-      vs.gates.map((g) => h("span", { class: `badge ${g.passed ? "ok" : "error"}`, title: `${g.direction}: needs ${g.direction === "minimize" ? "≤" : "≥"} ${g.threshold}` }, `${g.metric} ${g.value === null ? "—" : fmt.num(g.value, 3)} ${g.direction === "minimize" ? "≤" : "≥"} ${g.threshold}`)));
+    const status = vs.gates_status || (vs.gates_passed ? "pass" : "fail");
+    const overall = { pass: badge("all passed", "ok"), fail: badge("failed", "error"), inconclusive: badge("inconclusive", "warn") }[status];
+    return h("div", { class: "row" }, h("strong", {}, `${v} gates`), overall,
+      vs.gates.map((g) => {
+        const gs = g.status || (g.passed ? "pass" : "fail");
+        const kind = { pass: "ok", fail: "error", inconclusive: "warn" }[gs];
+        const needs = `${g.direction}: needs ${g.direction === "minimize" ? "≤" : "≥"} ${g.threshold}; n=${g.n || "?"}`;
+        return h("span", { class: `badge ${kind}`, title: g.reason ? `${needs}. Inconclusive: ${g.reason}` : needs },
+          `${g.metric} ${g.value === null ? "—" : fmt.num(g.value, 3)} ${g.direction === "minimize" ? "≤" : "≥"} ${g.threshold}${gs === "inconclusive" ? " ?" : ""}`);
+      }));
   });
   return h("div", { class: "card stack" },
     h("div", { class: "card-head" }, h("h2", {}, "Variant comparison"),
@@ -354,7 +372,8 @@ function summaryCard(summary, specs, variants) {
     h("div", { class: "table-wrap" }, h("table", {},
       h("thead", {}, h("tr", {}, h("th", {}, "Metric"), h("th", {}, "Goal"),
         shown.map((v) => h("th", { class: "num" }, `${v} · ${(summary.variants[v] && summary.variants[v].label) || ""}`)),
-        compare ? h("th", { class: "num" }, "Δ") : null)),
+        compare ? h("th", { class: "num" }, "Δ") : null,
+        compare ? h("th", { class: "num" }, `${Math.round((summary.confidence || 0.95) * 100)}% interval of Δ`) : null)),
       h("tbody", {}, rows))),
     gates.filter(Boolean));
 }

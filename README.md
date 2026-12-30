@@ -22,7 +22,7 @@ agent-ab serve --open                           # prints http://127.0.0.1:8765/?
 | Page | What it shows |
 |---|---|
 | Experiments | Every `experiments/*.yaml`, its variants, adapters, and models; start a run with chosen variants, tasks, and repetitions |
-| Runs | All runs with live progress; per-run variant comparison (metric, A, B, Δ coloured by the metric's goal), gates, a task × variant outcome matrix, and a filterable task-run table |
+| Runs | All runs with live progress; per-run variant comparison (metric, A, B, Δ coloured by the metric's goal, and the interval of Δ), gates (pass, fail or inconclusive), a task × variant outcome matrix, and a filterable task-run table |
 | Trace | Span tree with a timing waterfall, filters by span kind and errors, sort by duration, a detail pane for model calls, tool calls, validators (expected vs. observed), and the kept final workspace; export as JSON |
 | Compare | Two traces side by side, with validators whose outcome differs marked |
 | Playground | Edit one variant's messages, model, parameters, tool policy, and timeout; replay one task; compare with the source trace; save the edit as a new PromptObject plus a copy of the experiment with it as candidate; save and reload views |
@@ -135,6 +135,29 @@ side by side, with A/B deltas and gates:
 | deepeval | `deepeval.task_completion`, ... | [deepeval](https://github.com/confident-ai/deepeval) metrics, per task run |
 | Custom code | `custom.<name>`, `type: code` | a Python function you write |
 | Custom LLM judge | `custom.<name>`, `type: llm_judge` | an LLM judge with your rubric (deepeval G-Eval) |
+
+### Uncertainty and gates
+
+One run of a stochastic agent can flip a gate, so summaries carry intervals:
+
+- **Per variant:** each metric gets a 95% bootstrap interval once it has two or more task
+  runs.
+- **Between variants:** each delta (candidate − baseline) gets an interval too. When both
+  sides ran the same tasks and repetitions, the delta is paired. `task_success` also gets an
+  exact McNemar p-value.
+- **Gates:** a gate is `pass`, `fail` or `inconclusive`. It is inconclusive when the metric
+  has fewer task runs than `gate_min_n`, or when its interval includes the threshold. Only
+  `pass` counts as passed.
+
+```yaml
+metrics:
+  required_gates: {task_success: 0.85}
+  gate_min_n: 10        # default 1
+  confidence: 0.95      # default; the level of every interval
+```
+
+Bootstrap intervals use the experiment `seed`, so the same results always give the same
+summary. Raise `repetitions` to narrow them.
 
 ```bash
 python -m pip install -e '.[eval]'   # deepeval + the ollama client; built-in and code metrics need neither
