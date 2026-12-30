@@ -71,7 +71,7 @@ def host_path(arg: str) -> str:
     return re.sub(r"(/workspace|/agentab)(?=/|$|\s)", lambda m: MAPS[m.group(1)], arg)
 
 
-if cmd[0] == "tar" and cmd[1] == "-xf":
+if cmd[0] == "tar" and cmd[1] == "-xof":
     data = sys.stdin.buffer.read()
     with tarfile.open(fileobj=io.BytesIO(data)) as tar:
         tar.extractall(host_path(cmd[4]))

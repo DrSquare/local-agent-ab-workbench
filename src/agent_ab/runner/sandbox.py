@@ -613,7 +613,8 @@ class KubernetesPodSandbox(_ContainerPaths):
             self.image_digest = image_id.decode("utf-8", "replace").strip() or None
         for host_dir, target in ((self.workspace, AGENT_WORKSPACE), (self.scratch, AGENT_SCRATCH)):
             self._kubectl_run(
-                ["exec", "-i", self.name, "-c", "agent", "--", "tar", "-xf", "-", "-C", target],
+                # -o: don't restore the host's uid/gid; the pod drops CAP_CHOWN.
+                ["exec", "-i", self.name, "-c", "agent", "--", "tar", "-xof", "-", "-C", target],
                 input=_tar_dir(host_dir),
                 timeout=300,
             )
