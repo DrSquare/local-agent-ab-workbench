@@ -21,7 +21,12 @@ import threading
 import time
 
 from agent_ab.runner.adapters.agent_events import make_ingestor
-from agent_ab.runner.adapters.base import AdapterContext, AdapterOutcome
+from agent_ab.runner.adapters.base import (
+    AdapterContext,
+    AdapterOutcome,
+    count_steps,
+    step_limit_error,
+)
 from agent_ab.runner.sandbox import SandboxError, open_sandbox
 from agent_ab.schemas.harness import (
     SPLICE_EXTRA_ARGS,
@@ -125,8 +130,15 @@ def preview_command(
         "endpoint": default_endpoint(provider, endpoint),
         "tools": format_tools(tools.passed, harness.tools if harness else None) if tools else "",
     }
-    for name in ("workspace", "state_dir", "system_prompt_file", "user_prompt_file",
-                 "prompt_file", "tools_json_file", "task_id"):
+    for name in (
+        "workspace",
+        "state_dir",
+        "system_prompt_file",
+        "user_prompt_file",
+        "prompt_file",
+        "tools_json_file",
+        "task_id",
+    ):
         values[name] = f"<{name}>"
     return [fill(a, values) for a in command_template(harness, command, options, tools)]
 
@@ -164,6 +176,7 @@ class GenericCliAdapter:
             task_id=ctx.task.id,
             variant_id=ctx.variant_id,
             max_seconds=ctx.limits.max_seconds_per_task,
+            offline=ctx.offline,
         )
         ctx.session_span.attributes.update(sandbox.describe())
         if harness is not None:
@@ -199,6 +212,7 @@ class GenericCliAdapter:
         uses_files = any(p in arg for arg in template for p in _FILE_PLACEHOLDERS)
 
         outcome: AdapterOutcome | None = None
+        sandbox.cancel = ctx.cancel  # lets a slow setup step (an image pull) stop early
         try:
             if sandbox.kind == "local":
                 sandbox.prepare(env)
@@ -212,6 +226,9 @@ class GenericCliAdapter:
                         outcome = AdapterOutcome(
                             exit_code=None, error=str(exc), argv=[redact(a) for a in argv]
                         )
+            if outcome is None and ctx.cancel.is_set():
+                # Cancelled during a slow sandbox setup: don't start the agent.
+                outcome = AdapterOutcome(exit_code=None, error="cancelled", cancelled=True)
             if outcome is None:
                 outcome = self._execute(ctx, sandbox, argv, env, user_text, uses_files, ingestor)
         finally:
@@ -223,6 +240,9 @@ class GenericCliAdapter:
                     outcome = AdapterOutcome(exit_code=None, error=message)
                 else:
                     outcome.error = outcome.error or message
+            digest = getattr(sandbox, "image_digest", None)
+            if digest:
+                ctx.session_span.attributes["image_digest"] = digest
         return outcome
 
     @staticmethod
@@ -252,12 +272,20 @@ class GenericCliAdapter:
     def _execute(self, ctx, sandbox, argv, env, user_text, uses_files, ingestor) -> AdapterOutcome:
         proc = sandbox.start(argv, env, stdin=not uses_files)
         if proc.stdin is not None:
-            try:
-                if not uses_files:
-                    proc.stdin.write(user_text)
-                proc.stdin.close()
-            except OSError:
-                pass
+            stdin = proc.stdin
+
+            def feed_stdin() -> None:
+                # On its own thread: an agent that never reads a prompt larger than the
+                # pipe buffer would block this write, and with it the timeout and cancel
+                # checks below. Stopping the process breaks the pipe and ends the thread.
+                try:
+                    if not uses_files:
+                        stdin.write(user_text)
+                    stdin.close()
+                except (OSError, ValueError):
+                    pass
+
+            threading.Thread(target=feed_stdin, name="agent-stdin", daemon=True).start()
 
         lines: queue.Queue[str | None] = queue.Queue()
         stderr_chunks: list[str] = []
@@ -280,7 +308,8 @@ class GenericCliAdapter:
         deadline = time.monotonic() + ctx.limits.max_seconds_per_task
         stdout_parts: list[str] = []
         kept = 0
-        timed_out = cancelled = False
+        timed_out = cancelled = step_limited = False
+        max_steps = ctx.limits.max_steps_per_task
         while True:
             if ctx.cancel.is_set():
                 cancelled = True
@@ -302,6 +331,11 @@ class GenericCliAdapter:
                 kept += len(line)
             if ingestor is not None:
                 ingestor.feed(line, ctx.clock.now())
+                # Steps are only visible through an event stream; text output can't be limited.
+                if count_steps(ctx.recorder) > max_steps:
+                    step_limited = True
+                    sandbox.stop(proc)
+                    break
 
         try:
             exit_code: int | None = proc.wait(timeout=10)
@@ -328,15 +362,18 @@ class GenericCliAdapter:
             error = f"timed out after {ctx.limits.max_seconds_per_task}s"
         elif cancelled:
             error = "cancelled"
+        elif step_limited:
+            error = step_limit_error(max_steps)
         elif exit_code not in (0, None):
             tail = stderr.strip().splitlines()[-1:] or ["(no stderr)"]
             error = f"exit code {exit_code}: {tail[0][:300]}"
         elif getattr(ingestor, "error", None):
             error = f"agent reported an error: {str(ingestor.error)[:300]}"
         return AdapterOutcome(
-            exit_code=None if timed_out or cancelled else exit_code,
+            exit_code=None if timed_out or cancelled or step_limited else exit_code,
             timed_out=timed_out,
             cancelled=cancelled,
+            step_limited=step_limited,
             final_output=final_output,
             error=error,
             argv=[redact(a) for a in argv],

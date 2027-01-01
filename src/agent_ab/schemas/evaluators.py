@@ -83,6 +83,18 @@ class JudgeConfig(StrictBaseModel):
         default=False,
         description="Ollama only: let reasoning models think before answering (much slower).",
     )
+    timeout_seconds: float = Field(
+        default=120.0,
+        gt=0,
+        le=3600,
+        description="Longest one metric may wait for this judge; then it is an error.",
+    )
+    max_concurrency: int = Field(
+        default=4,
+        ge=1,
+        le=64,
+        description="Metrics scored by this judge at once (per workbench process).",
+    )
 
     @field_validator("model")
     @classmethod
@@ -442,6 +454,12 @@ class CodeMetricConfig(CustomMetricBase):
     unit: str | None = None
     threshold: float | None = None
     options: dict[str, Any] = Field(default_factory=dict)
+    timeout_seconds: float = Field(
+        default=60.0,
+        gt=0,
+        le=3600,
+        description="The function runs in a worker process; past this it is stopped.",
+    )
 
     @field_validator("function")
     @classmethod

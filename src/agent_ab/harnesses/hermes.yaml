@@ -47,4 +47,14 @@ tools:
     memory: memory
   native: [web, search, terminal, file, browser, vision, image_gen, skills, tts, todo, memory,
            session_search, cronjob, code_execution, delegation, clarify, connections, debugging, safe]
+  # Events name the function, not the toolset. Names from the Hermes tool reference;
+  # not yet checked against a live run.
+  trace_names:
+    terminal: shell
+    patch: edit_file
+    web_extract: web_fetch
+    execute_code: code_execution
+    "browser_*": browser
 output: hermes_stream_json
+# Printed by `agent-ab doctor` and recorded in run.json and on each agent session span.
+version_command: [hermes, --version]

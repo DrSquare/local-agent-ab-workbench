@@ -85,6 +85,18 @@ drop. The error names the fix: add a `tool_map` entry, or block the tool. For de
 profiles, a blocked tool with no known native name can't be switched off. `validate-experiment`
 warns about it, and the trace scan still flags any use of it.
 
+Every tool call in a trace keeps the name the agent reported (`tool_name`) and also gets the
+workbench name (`canonical_name`): pi's `bash`, Hermes's `terminal` and OpenClaw's `exec` all
+become `shell`. Metrics that compare tool use, such as deepeval's `tool_correctness`, use
+the workbench name, so a pi variant and a Hermes variant are scored against the same
+`expected_tools`. Write `expected_tools` in workbench names. The GUI shows both.
+
+The workbench name comes from reversing `tools.map` wherever one workbench name maps to one
+native name. When the names in the agent's events differ from its flag values, add
+`tools.trace_names`. Hermes needs it: `--toolsets file` enables six tools, and its events say
+`read_file` or `patch`. A key ending in `*` matches a prefix (`browser_*: browser`). Names
+with no entry stay as they are.
+
 After the run, the trace scan counts calls to blocked tools under both names, so pi's `bash`
 counts when `shell` is blocked. The final tool list is also written to `{tools_json_file}`
 (and `AGENT_AB_TOOLS_FILE`) for wrappers that want more than names: kind, policy,
@@ -120,8 +132,14 @@ tools:
   map: {shell: sh, read_file: read}
   native: [sh, read, write]
   unmapped: error             # or drop, or pass
+  # trace_names: {sh: shell}  # names in the agent's events -> workbench names, if not map's
 output: text                  # pi_json, hermes_stream_json, openclaw_json
+version_command: [my-agent, --version]  # recorded in run.json and traces; no placeholders
 ```
+
+`agent-ab doctor` warns when the version printed names a different version number from the
+`verified:` note. The `--version` flags of Hermes and OpenClaw are assumed, not checked
+against their docs. If one fails, the run records the error and carries on.
 
 Placeholders:
 

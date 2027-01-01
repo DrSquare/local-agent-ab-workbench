@@ -1,0 +1,77 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  lint:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: python -m pip install "ruff==0.14.10"
+      - run: ruff check src tests
+      - run: ruff format --check src tests
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: GUI script parses
+        run: node --check src/agent_ab/web/app.js
+
+  test:
+    name: test (${{ matrix.os }}, py${{ matrix.python }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+        python: ["3.11", "3.13"]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+          cache: pip
+      - run: python -m pip install -e ".[dev]"
+      - run: python -m pytest -q --timeout=120
+      - name: Validate example configs
+        shell: bash
+        run: |
+          for f in experiments/*.yaml; do agent-ab validate-experiment "$f"; done
+          agent-ab validate-taskpack taskpacks/desktop_basics/tasks.yaml
+          agent-ab harnesses
+
+  sandboxes:
+    # Real Docker and a real kind cluster, with the stand-in agent in an image (review M6, L6).
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+      - run: python -m pip install -e ".[dev]"
+      - name: Build the agent image
+        run: docker build -t agent-ab-fake-agent:ci -f tests/fixtures/Dockerfile.fake-agent tests/fixtures
+      - name: Docker sandbox
+        env:
+          AGENT_AB_REAL_DOCKER: "1"
+        run: python -m pytest -q --timeout=300 tests/test_real_sandboxes.py -k "docker or offline"
+      - uses: helm/kind-action@v1
+        with:
+          cluster_name: agent-ab
+      - name: Load the image and make the namespace
+        run: |
+          kind load docker-image agent-ab-fake-agent:ci --name agent-ab
+          kubectl create namespace agent-eval
+      - name: Kubernetes sandbox
+        env:
+          AGENT_AB_REAL_KIND: "1"
+        run: python -m pytest -q --timeout=300 tests/test_real_sandboxes.py -k "kind or pod"

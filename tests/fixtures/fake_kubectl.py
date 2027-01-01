@@ -36,6 +36,24 @@ if verb == "apply":
     sys.exit(0)
 if verb == "wait":
     sys.exit(0)
+if args[:2] == ["config", "current-context"]:
+    print("kind-kind")
+    sys.exit(0)
+if args[:2] == ["get", "namespace"]:
+    print(f"namespace/{args[2]}")
+    sys.exit(0)
+if args[:2] == ["auth", "can-i"]:
+    denied = os.environ.get("FAKE_K8S_DENY", "").split(",")
+    sub = next((a.split("=", 1)[1] for a in args if a.startswith("--subresource=")), None)
+    resource = f"{args[3]}/{sub}" if sub else args[3]
+    if resource in denied or args[2] in denied:  # a resource (pods/exec), or a verb
+        print("no")
+        sys.exit(1)
+    print("yes")
+    sys.exit(0)
+if verb == "get":  # the agent container's image id
+    print("registry.example/agent@sha256:" + "ef" * 32, end="")
+    sys.exit(0)
 if verb == "delete":
     shutil.rmtree(pod_dir(args[2]), ignore_errors=True)
     (root / "deleted.txt").open("a").write(args[2] + "\n")
@@ -45,7 +63,7 @@ rest = args[1:]
 if rest[0] == "-i":
     rest = rest[1:]
 pod = pod_dir(rest[0])
-cmd = rest[rest.index("--") + 1:]
+cmd = rest[rest.index("--") + 1 :]
 MAPS = {"/workspace": (pod / "workspace").as_posix(), "/agentab": (pod / "agentab").as_posix()}
 
 
@@ -53,7 +71,7 @@ def host_path(arg: str) -> str:
     return re.sub(r"(/workspace|/agentab)(?=/|$|\s)", lambda m: MAPS[m.group(1)], arg)
 
 
-if cmd[0] == "tar" and cmd[1] == "-xf":
+if cmd[0] == "tar" and cmd[1] == "-xof":
     data = sys.stdin.buffer.read()
     with tarfile.open(fileobj=io.BytesIO(data)) as tar:
         tar.extractall(host_path(cmd[4]))
@@ -76,6 +94,7 @@ for item in manifest["spec"]["containers"][0]["env"]:
     else:
         ref = item["valueFrom"]["secretKeyRef"]
         env[item["name"]] = f"secret:{ref['name']}/{ref['key']}"
-proc = subprocess.run([host_path(a) for a in cmd[4:]], cwd=pod / "workspace", env=env,
-                      stdin=sys.stdin)
+proc = subprocess.run(
+    [host_path(a) for a in cmd[4:]], cwd=pod / "workspace", env=env, stdin=sys.stdin
+)
 sys.exit(proc.returncode)

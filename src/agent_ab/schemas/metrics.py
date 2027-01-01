@@ -453,6 +453,23 @@ class MetricSelection(StrictBaseModel):
         default_factory=dict,
         description="Optional metric thresholds, e.g. task_success: 0.85.",
     )
+    judge_cache: bool = Field(
+        default=True,
+        description="Reuse a judge's score when the same metric, judge and inputs come again "
+        "(runs/judge_cache.sqlite). Turn off to always ask the judge.",
+    )
+    gate_min_n: int = Field(
+        default=1,
+        ge=1,
+        description="A gate with fewer task runs than this is inconclusive, not passed.",
+    )
+    confidence: float = Field(
+        default=0.95,
+        gt=0.5,
+        lt=1.0,
+        description="Confidence level of the bootstrap intervals on metrics and deltas. A gate "
+        "whose interval includes its threshold is inconclusive.",
+    )
     report_groups: list[MetricCategory] = Field(default_factory=list)
     judges: dict[str, JudgeConfig] = Field(
         default_factory=dict,

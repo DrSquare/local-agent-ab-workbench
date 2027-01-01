@@ -112,6 +112,21 @@ class HarnessTools(StrictBaseModel):
         default=UnmappedTools.ERROR,
         description="What to do with an enabled tool that has no native name.",
     )
+    trace_names: dict[str, str] = Field(
+        default_factory=dict,
+        description="Tool name as it appears in the agent's trace -> workbench name, for when "
+        "the trace names differ from the flag values in map (hermes: --toolsets file, but "
+        "events name read_file). A key ending in * matches a prefix. Entries from map that "
+        "point one workbench name at one native name are added automatically.",
+    )
+
+    @field_validator("trace_names")
+    @classmethod
+    def trace_names_not_blank(cls, value: dict[str, str]) -> dict[str, str]:
+        blank = [k for k, v in value.items() if not k.strip() or not v.strip()]
+        if blank:
+            raise ValueError(f"tools.trace_names has blank names: {blank}")
+        return value
 
     @model_validator(mode="after")
     def deny_needs_args_and_names(self) -> HarnessTools:
@@ -138,6 +153,22 @@ class HarnessProfile(StrictBaseModel):
     env: dict[str, str] = Field(default_factory=dict)
     tools: HarnessTools | None = None
     output: OutputFormat = OutputFormat.TEXT
+    version_command: list[str] | None = Field(
+        default=None,
+        min_length=1,
+        description="Argument list that prints the agent's version, e.g. [pi, --version]. "
+        "Run once per variant per run; the first line goes into run.json and the traces.",
+    )
+
+    @field_validator("version_command")
+    @classmethod
+    def version_command_is_literal(cls, value: list[str] | None) -> list[str] | None:
+        if value is not None:
+            if any(not item.strip() for item in value):
+                raise ValueError("version_command items must not be blank")
+            if any(_PLACEHOLDER_RE.search(item) for item in value):
+                raise ValueError("version_command takes no placeholders")
+        return value
 
     @field_validator("command", mode="before")
     @classmethod
@@ -306,3 +337,32 @@ def format_tools(names: tuple[str, ...], harness: HarnessTools | None) -> str:
         return json.dumps(list(names))
     separator = harness.separator if harness is not None else ","
     return separator.join(names)
+
+
+def trace_name_map(
+    harness: HarnessTools | None, tool_map: dict[str, str] | None = None
+) -> dict[str, str]:
+    """Tool name in an agent's trace -> workbench (canonical) name.
+
+    Reverses ``map`` (plus the variant's ``tool_map``) where exactly one workbench name maps
+    to a native name, then applies the profile's explicit ``trace_names``.
+    """
+
+    by_native: dict[str, list[str]] = {}
+    for canonical, native in {**(harness.map if harness else {}), **(tool_map or {})}.items():
+        by_native.setdefault(native, []).append(canonical)
+    names = {native: names[0] for native, names in by_native.items() if len(names) == 1}
+    if harness is not None:
+        names.update(harness.trace_names)
+    return names
+
+
+def canonical_tool(name: str, names: dict[str, str]) -> str:
+    """The workbench name for a tool the agent reported; unknown names stay as they are."""
+
+    if name in names:
+        return names[name]
+    prefixes = [k for k in names if k.endswith("*") and name.startswith(k[:-1])]
+    if prefixes:
+        return names[max(prefixes, key=len)]
+    return name

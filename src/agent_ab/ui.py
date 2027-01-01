@@ -32,6 +32,7 @@ THEME = Theme(
         "accent": f"bold #8cc8ff on {BG}",
         "ok": f"bold #6fe0a0 on {BG}",
         "error": f"bold #ff8a8a on {BG}",
+        "warn": f"bold #ffd27a on {BG}",
         "border": BORDER,
         "border.ok": "#4fae7a",
         "border.error": "#d46a6a",

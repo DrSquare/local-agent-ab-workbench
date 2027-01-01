@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import threading
+import time
 import traceback
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
@@ -97,6 +98,22 @@ class RunManager:
             return False
         active.cancel.set()
         return True
+
+    def shutdown(self, timeout: float = 10.0) -> list[str]:
+        """Cancel every active or queued run and wait up to ``timeout`` seconds in all.
+
+        Called when the server stops: the runner's worker pool is joined at interpreter
+        exit, so a run left going would keep the process alive until its tasks end.
+        Returns the ids of runs still going when the time ran out.
+        """
+        with self._lock:
+            active = list(self._active.values())
+        for run in active:
+            run.cancel.set()
+        deadline = time.monotonic() + timeout
+        for run in active:
+            run.thread.join(max(0.0, deadline - time.monotonic()))
+        return [run.run_id for run in active if run.thread.is_alive()]
 
     def is_active(self, run_id: str) -> bool:
         with self._lock:

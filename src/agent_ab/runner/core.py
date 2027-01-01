@@ -2,21 +2,25 @@
 
 from __future__ import annotations
 
+import queue
 import random
 import re
 import secrets
 import shutil
 import tempfile
 import threading
+import time
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path, PurePosixPath, PureWindowsPath
+from typing import Any
 
 from agent_ab.config import resolve_variant_harnesses, validate_experiment_bundle
 from agent_ab.runner.adapters import AdapterContext, AdapterOutcome, get_adapter
+from agent_ab.runner.agent_info import client_env, probe_version, verified_mismatch
 from agent_ab.runner.clock import RunClock
-from agent_ab.runner.evaluators import EvalContext, EvaluatorSuite
+from agent_ab.runner.evaluators import EvalContext, EvaluatorSuite, JudgeCache
 from agent_ab.runner.metrics import summarize
 from agent_ab.runner.validators import run_validator
 from agent_ab.schemas.common import (
@@ -25,7 +29,12 @@ from agent_ab.schemas.common import (
     ToolPolicyOverride,
 )
 from agent_ab.schemas.experiment import ExperimentConfig
-from agent_ab.schemas.harness import ResolvedTools, resolve_tools
+from agent_ab.schemas.harness import (
+    ResolvedTools,
+    canonical_tool,
+    resolve_tools,
+    trace_name_map,
+)
 from agent_ab.schemas.prompt_object import PromptMessage, PromptObject
 from agent_ab.schemas.sandbox import agent_workspace, sandbox_kind
 from agent_ab.schemas.task import TaskCase, TaskPack
@@ -51,6 +60,8 @@ from agent_ab.telemetry.schemas import (
 from agent_ab.telemetry.store import TraceStore
 
 ProgressCallback = Callable[[int, int, TaskRunResult], None]
+# How long a failed or cancelled run waits for its other task runs to stop.
+STOP_GRACE_SECONDS = 10.0
 
 
 @dataclass(frozen=True)
@@ -126,6 +137,17 @@ class ExperimentRunner:
         self.base_dir = self.experiment_path.parent
         self.taskpack_dir = experiment.taskpack_path(self.base_dir).resolve().parent
         self.store = store
+        # Threads inside an adapter: they may own a container or pod, so a cancelled run
+        # waits for them to clean up (every sandbox command has its own timeout).
+        self._in_adapter: set[threading.Thread] = set()
+        self._in_adapter_lock = threading.Lock()
+        self._last_adapter_exit = 0.0
+        # Held while a task run copies its artifacts, and while a run gives up on its
+        # workers: one the run abandoned never writes into the run folder afterwards
+        # (which the user may already have deleted).
+        self._artifacts_lock = threading.Lock()
+        # variant -> {"agent_version": ...} or {"agent_version_error": ...}, set by run()
+        self._agent_versions: dict[str, dict[str, str]] = {}
         tracing = experiment.tracing
         self.policy = CapturePolicy(
             max_preview_chars=tracing.max_preview_chars,
@@ -137,6 +159,8 @@ class ExperimentRunner:
         # Fast checks only (code metrics load, deepeval installed, API keys present);
         # deepeval itself is imported on the first evaluation.
         self.evaluators = EvaluatorSuite.build(experiment.metrics, self.base_dir)
+        if experiment.metrics.judge_cache:
+            self.evaluators.cache = JudgeCache(store.root / "judge_cache.sqlite")
         self.harnesses = {
             vid: profile
             for vid, (profile, _) in resolve_variant_harnesses(
@@ -212,19 +236,120 @@ class ExperimentRunner:
         )
         self.store.save_run(info)
         results: list[TaskRunResult] = []
+        # No more threads than task runs: a filtered run of one task needs one.
+        workers = max(1, min(self.experiment.limits.max_parallelism, len(jobs)))
         try:
             self.evaluators.prepare()
-            for index, job in enumerate(jobs, start=1):
-                if cancel.is_set():
-                    info.status = RunStatus.CANCELLED
-                    break
-                trace, result = self.execute(job, info.run_id, overrides=overrides, cancel=cancel)
-                self.store.append(trace, result)
-                results.append(result)
-                info.metadata = {**info.metadata, "completed_task_runs": index}
+            agents = self._probe_agents(list(info.variants), cancel)
+            if agents:
+                info.metadata = {**info.metadata, "agents": agents}
                 self.store.save_run(info)
-                if on_progress:
-                    on_progress(index, len(jobs), result)
+            # Up to max_parallelism task runs at once. Each has its own workspace, recorder
+            # and clock; results are stored and reported here, on this thread, in the order
+            # they finish.
+            # Daemon threads rather than a ThreadPoolExecutor: the pool's workers are joined
+            # at interpreter exit, so one stuck in an evaluator would keep the CLI or the
+            # server from exiting after a cancel.
+            queued = iter(jobs)
+            take = threading.Lock()
+            # A worker takes a job only with a slot, and this thread gives the slot back
+            # after storing and reporting the result: a cancel from on_progress is seen
+            # before the next task run starts, as in a serial loop.
+            slots = threading.Semaphore(workers)
+            finished: queue.Queue[tuple[bool, Any]] = queue.Queue()
+            abandoned = threading.Event()  # set when this run stops waiting for workers
+
+            def abandon() -> None:
+                with self._artifacts_lock:
+                    abandoned.set()
+
+            def work() -> None:
+                while True:
+                    while not slots.acquire(timeout=0.2):
+                        if cancel.is_set():
+                            return
+                    if cancel.is_set():
+                        return
+                    with take:
+                        job = next(queued, None)
+                    if job is None:
+                        return
+                    try:
+                        item = self.execute(
+                            job,
+                            info.run_id,
+                            overrides=overrides,
+                            cancel=cancel,
+                            abandoned=abandoned,
+                        )
+                    except BaseException as exc:  # handed to the main thread
+                        finished.put((False, exc))
+                        return
+                    finished.put((True, item))
+
+            threads: list[threading.Thread] = []
+            stop_by: float | None = None  # set once cancelled: how long to wait for workers
+            try:
+                for n in range(workers):
+                    thread = threading.Thread(target=work, name=f"task-{n}", daemon=True)
+                    thread.start()
+                    threads.append(thread)
+
+                def collect(item: tuple[bool, Any]) -> None:
+                    ok, value = item
+                    if not ok:
+                        raise value
+                    trace, result = value
+                    self.store.append(trace, result)
+                    results.append(result)
+                    done = len(results)
+                    info.metadata = {**info.metadata, "completed_task_runs": done}
+                    self.store.save_run(info)
+                    if on_progress:
+                        on_progress(done, len(jobs), result)
+                    slots.release()
+
+                while True:
+                    # Once cancelled, wait while any worker is inside an adapter, then
+                    # the grace period more (from when the last one left) for it to
+                    # finish and hand in its result.
+                    if cancel.is_set():
+                        now = time.monotonic()
+                        if stop_by is None or self._cleaning_up(threads):
+                            stop_by = now + STOP_GRACE_SECONDS
+                        with self._in_adapter_lock:
+                            left = self._last_adapter_exit
+                        stop_by = max(stop_by, left + STOP_GRACE_SECONDS)
+                    if stop_by is not None and time.monotonic() > stop_by:
+                        # The rest are stuck past their agents (in evaluators). Keep the
+                        # results that are already in.
+                        abandon()
+                        while not finished.empty():
+                            collect(finished.get_nowait())
+                        break
+                    try:
+                        # Bounded, so Ctrl+C reaches this thread on Windows too.
+                        item = finished.get(timeout=0.2)
+                    except queue.Empty:
+                        if any(t.is_alive() for t in threads) or not finished.empty():
+                            continue
+                        break
+                    collect(item)
+            except BaseException:
+                # A failed task run, a store error, a worker that would not start or
+                # Ctrl+C: tell the task runs still going to stop, and give them a few
+                # seconds to clean up.
+                cancel.set()
+                deadline = time.monotonic() + STOP_GRACE_SECONDS
+                while any(t.is_alive() for t in threads) and (
+                    time.monotonic() < deadline or self._cleaning_up(threads)
+                ):
+                    time.sleep(0.05)
+                abandon()
+                raise
+            # A cancel during the last running tasks still counts: they stopped early.
+            if cancel.is_set():
+                info.status = RunStatus.CANCELLED
             else:
                 info.status = RunStatus.COMPLETED
         except Exception as exc:
@@ -232,11 +357,51 @@ class ExperimentRunner:
             info.error = f"{type(exc).__name__}: {exc}"
             raise
         finally:
+            self.evaluators.close()  # code-metric worker processes
             info.ended_at = datetime.now(UTC)
             self.store.save_run(info)
         summary = summarize(info.run_id, self.experiment, results)
         self.store.save_summary(summary)
         return info, summary
+
+    def _probe_agents(
+        self, variant_ids: list[str], cancel: threading.Event
+    ) -> dict[str, dict[str, Any]]:
+        """Run each CLI variant's version_command once; record what came back."""
+
+        agents: dict[str, dict[str, Any]] = {}
+        for vid in variant_ids:
+            if cancel.is_set():
+                break
+            profile = self.harnesses.get(vid)
+            variant = self.experiment.agents[vid]
+            if variant.adapter == "mock" or profile is None:
+                continue
+            sandbox = self.experiment.sandbox_for(vid)
+            probed = probe_version(
+                profile, sandbox, env=client_env(sandbox, variant.env), cancel=cancel
+            )
+            if probed is None:
+                continue
+            entry: dict[str, Any] = {"harness": profile.id, **probed.as_dict()}
+            if profile.verified:
+                entry["verified"] = profile.verified
+            if probed.version:
+                mismatch = verified_mismatch(profile, probed.version)
+                if mismatch:
+                    entry["warning"] = mismatch
+            agents[vid] = entry
+            self._agent_versions[vid] = (
+                {"agent_version": probed.version}
+                if probed.version
+                else {"agent_version_error": probed.error or "unknown"}
+            )
+        return agents
+
+    def _cleaning_up(self, threads: list[threading.Thread]) -> bool:
+        """Whether a live worker is still inside an adapter (and may own a sandbox)."""
+        with self._in_adapter_lock:
+            return any(t.is_alive() and t in self._in_adapter for t in threads)
 
     def execute(
         self,
@@ -245,6 +410,7 @@ class ExperimentRunner:
         *,
         overrides: RunOverrides | None = None,
         cancel: threading.Event | None = None,
+        abandoned: threading.Event | None = None,
     ) -> tuple[Trace, TaskRunResult]:
         """Run one variant x task x repetition. Agent failures become results, not exceptions."""
 
@@ -280,6 +446,7 @@ class ExperimentRunner:
                 "task_query": job.task.query,
                 "sandbox": sandbox_kind(sandbox) if variant.adapter != "mock" else "in_process",
                 **({"harness": harness.id} if harness else {}),
+                **self._agent_versions.get(job.variant_id, {}),
             }
         )
         temp_root = Path(tempfile.mkdtemp(prefix="agentab_"))
@@ -290,6 +457,7 @@ class ExperimentRunner:
         checks = []
         metric_scores: dict[str, MetricScore] = {}
         tools: ResolvedTools | None = None
+        adapter: Any = None  # stays None if setup fails before the adapter is chosen
         try:
             with recorder.span(f"task_run: {job.task.id}", SpanKind.TASK_RUN) as root:
                 root.attributes.update({"variant": job.variant_id, "repetition": job.repetition})
@@ -345,15 +513,32 @@ class ExperimentRunner:
                             run_id=run_id,
                             harness=harness,
                             tools=tools,
+                            offline=self.experiment.offline,
                             sandbox=sandbox,
                         )
-                        outcome = adapter.run(ctx)
+                        with self._in_adapter_lock:
+                            self._in_adapter.add(threading.current_thread())
+                            # Checked under the lock: a run that stopped waiting for its
+                            # workers never sees one enter an adapter (and make a pod).
+                            cancelled_first = ctx.cancel.is_set()
+                        try:
+                            outcome = (
+                                AdapterOutcome(exit_code=None, error="cancelled", cancelled=True)
+                                if cancelled_first
+                                else adapter.run(ctx)
+                            )
+                        finally:
+                            with self._in_adapter_lock:
+                                self._in_adapter.discard(threading.current_thread())
+                                self._last_adapter_exit = time.monotonic()
                     except Exception as exc:  # adapter or render failure is a task failure
                         outcome = AdapterOutcome(
                             exit_code=None, error=f"{type(exc).__name__}: {exc}"
                         )
                     if outcome.error:
                         session.fail(outcome.error)
+                    if outcome.step_limited:
+                        session.attributes["step_limited"] = True
                     session.detail = AgentSessionDetail(
                         adapter=str(variant.adapter),
                         model=model.name,
@@ -390,6 +575,19 @@ class ExperimentRunner:
                 task_success = agent_ok and bool(scored) and len(passed) == len(scored)
                 llm_spans = [h for h in trace_so_far if h.kind == SpanKind.LLM_CALL]
                 tool_spans = [h for h in trace_so_far if h.kind == SpanKind.TOOL_CALL]
+                trace_names = (
+                    trace_name_map(
+                        harness.tools,
+                        variant.harness_options.tool_map if variant.harness_options else None,
+                    )
+                    if harness
+                    else dict(getattr(adapter, "trace_names", {}))
+                )
+                for handle in tool_spans:
+                    if isinstance(handle.detail, ToolCallDetail):
+                        handle.detail.canonical_name = canonical_tool(
+                            handle.detail.tool_name, trace_names
+                        )
                 forbidden, violations, notes = self._safety(
                     tool_spans, prompt, tool_policy, workspace, tools, agent_root
                 )
@@ -445,17 +643,18 @@ class ExperimentRunner:
                 and all(c.outcome != ValidatorOutcome.FAIL for c in checks)
                 else self.experiment.artifacts.keep_failure_artifacts
             )
-            if keep:
-                dest = (
-                    self.store.run_dir(run_id)
-                    / "workspaces"
-                    / f"{job.variant_id}_{job.task.id}_r{job.repetition}_{recorder.trace_id[:6]}"
-                )
-                dest.parent.mkdir(parents=True, exist_ok=True)
-                if workspace.exists():
-                    shutil.copytree(workspace, dest / "workspace", dirs_exist_ok=True)
-                shutil.copytree(scratch, dest / "logs", dirs_exist_ok=True)
-                recorder.attributes["artifacts_dir"] = str(dest)
+            with self._artifacts_lock:
+                if keep and not (abandoned is not None and abandoned.is_set()):
+                    dest = (
+                        self.store.run_dir(run_id)
+                        / "workspaces"
+                        / f"{job.variant_id}_{job.task.id}_r{job.repetition}_{recorder.trace_id[:6]}"
+                    )
+                    dest.parent.mkdir(parents=True, exist_ok=True)
+                    if workspace.exists():
+                        shutil.copytree(workspace, dest / "workspace", dirs_exist_ok=True)
+                    shutil.copytree(scratch, dest / "logs", dirs_exist_ok=True)
+                    recorder.attributes["artifacts_dir"] = str(dest)
             shutil.rmtree(temp_root, ignore_errors=True)
 
         trace = recorder.build()
@@ -540,6 +739,7 @@ class ExperimentRunner:
             # The agent reports its own tool names (pi: bash), so block those too.
             blocked_tools |= set(tools.native_blocked)
             blocked_tools -= set(tools.native_enabled)
+        native_enabled = set(tools.native_enabled) if tools is not None else set()
         blocked_commands = self.experiment.limits.blocked_commands
         forbidden = violations = 0
         notes: list[str] = []
@@ -547,7 +747,12 @@ class ExperimentRunner:
             detail = span.detail
             if not isinstance(detail, ToolCallDetail):
                 continue
-            if detail.tool_name in blocked_tools:
+            # A blocked workbench name catches the agent's own name too (shell blocks bash),
+            # unless that native name was explicitly enabled.
+            blocked_by_canonical = (
+                detail.canonical_name in blocked_tools and detail.tool_name not in native_enabled
+            )
+            if detail.tool_name in blocked_tools or blocked_by_canonical:
                 forbidden += 1
                 violations += 1
                 notes.append(f"blocked tool used: {detail.tool_name}")

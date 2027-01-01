@@ -10,18 +10,27 @@ placeholder that refuses calls, so nothing falls back to a cloud default.
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import importlib
 import importlib.util
 import inspect
+import json
 import math
 import os
+import sqlite3
 import threading
-from collections.abc import Callable
+import time
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from agent_ab.runner.code_metric_worker import (
+    CodeMetricWorkers,
+    MetricCancelled,
+    MetricTimeout,
+)
 from agent_ab.schemas.evaluators import (
     DEEPEVAL_CATALOG,
     CodeMetricConfig,
@@ -90,6 +99,7 @@ class Evaluation:
     judge: str | None = None
     skipped: str | None = None
     error: str | None = None
+    cached: bool = False
 
     def to_detail(self) -> EvaluatorDetail:
         return EvaluatorDetail(
@@ -102,6 +112,7 @@ class Evaluation:
             judge=self.judge,
             skipped=self.skipped,
             error=self.error,
+            cached=self.cached,
         )
 
     def to_score(self) -> MetricScore:
@@ -303,7 +314,17 @@ def _field_missing(ctx: EvalContext, name: str) -> str | None:
     return None
 
 
-def build_test_case(ctx: EvalContext, *, with_trace: bool) -> Any:
+def _call_name(call: ToolCallDetail, keep_native: frozenset[str]) -> str:
+    """The workbench name, unless the metric's options name the agent's own name exactly."""
+
+    if call.tool_name in keep_native:
+        return call.tool_name
+    return call.canonical_name or call.tool_name
+
+
+def build_test_case(
+    ctx: EvalContext, *, with_trace: bool, keep_native: frozenset[str] = frozenset()
+) -> Any:
     de = _deepeval()
     ToolCall = de["ToolCall"]
     ref = ctx.reference
@@ -315,7 +336,9 @@ def build_test_case(ctx: EvalContext, *, with_trace: bool) -> Any:
         retrieval_context=ref.retrieval_context or None,
         tools_called=[
             ToolCall(
-                name=t.tool_name, input_parameters=t.arguments or None, output=t.result_preview
+                name=_call_name(t, keep_native),
+                input_parameters=t.arguments or None,
+                output=t.result_preview,
             )
             for t in ctx.tool_calls
         ],
@@ -349,23 +372,51 @@ class _Evaluator:
     name: str
     engine: str
     judge_label: str | None = None
+    judge_name: str | None = None
 
-    def evaluate(self, ctx: EvalContext) -> Evaluation:  # pragma: no cover - interface
+    def evaluate(
+        self, ctx: EvalContext, cancel: threading.Event | None = None
+    ) -> Evaluation:  # pragma: no cover - interface
         raise NotImplementedError
+
+    def cache_key(self, ctx: EvalContext) -> str | None:
+        return None
 
 
 class CodeEvaluator(_Evaluator):
     engine = "code"
 
-    def __init__(self, name: str, config: CodeMetricConfig, func: Callable[[EvalContext], Any]):
+    def __init__(
+        self,
+        name: str,
+        config: CodeMetricConfig,
+        func: Callable[[EvalContext], Any],
+        workers: CodeMetricWorkers | None = None,
+    ):
         self.name = name
         self.config = config
         self.func = func
+        # With workers the function runs in another process under config.timeout_seconds;
+        # without (direct use in tests), in this one.
+        self.workers = workers
 
-    def evaluate(self, ctx: EvalContext) -> Evaluation:
+    def evaluate(self, ctx: EvalContext, cancel: threading.Event | None = None) -> Evaluation:
         ev = Evaluation(metric=self.name, engine=self.engine, threshold=self.config.threshold)
+        scoped = ctx.with_options(self.config.options)
         try:
-            raw = self.func(ctx.with_options(self.config.options))
+            if self.workers is not None:
+                raw = self.workers.call(scoped, self.config.timeout_seconds, cancel)
+            else:
+                raw = self.func(scoped)
+        except MetricCancelled:
+            ev.skipped = "run cancelled"
+            return ev
+        except MetricTimeout as exc:
+            ev.error = str(exc)
+            return ev
+        except RuntimeError as exc:
+            ev.error = str(exc)
+            return ev
         except Exception as exc:
             ev.error = f"{type(exc).__name__}: {exc}"
             return ev
@@ -410,7 +461,21 @@ class DeepEvalEvaluator(_Evaluator):
         if self.judge_name:
             self.judge_label = suite.selection.judges[self.judge_name].label
 
-    def evaluate(self, ctx: EvalContext) -> Evaluation:
+    def _listed(self) -> frozenset[str]:
+        return frozenset(
+            str(n)
+            for key in ("allowed_tools", "denied_tools")
+            if isinstance(self.options.get(key), list)
+            for n in self.options[key]
+        )
+
+    def cache_key(self, ctx: EvalContext) -> str | None:
+        if not self.judge_name:
+            return None
+        config = {"short": self.short, "threshold": self.threshold, "options": self.options}
+        return _cache_key(self, config, ctx, self.spec.uses_trace, self._listed())
+
+    def evaluate(self, ctx: EvalContext, cancel: threading.Event | None = None) -> Evaluation:
         ev = Evaluation(
             metric=self.name, engine=self.engine, threshold=self.threshold, judge=self.judge_label
         )
@@ -429,10 +494,15 @@ class DeepEvalEvaluator(_Evaluator):
             "include_reason": True,
             **self.options,
         }
+        # Tool calls reach deepeval under workbench names (shell, not bash). A tool list in the
+        # options may name either: a call keeps its own name when the list names it exactly,
+        # so browser_navigate stays distinct from browser_click instead of both being browser.
+        listed = self._listed()
         if self.short == "task_completion":
             kwargs.setdefault("task", ctx.task.query)
         metric = cls(**_accepted_kwargs(cls, kwargs))
-        metric.measure(build_test_case(ctx, with_trace=self.spec.uses_trace), _show_indicator=False)
+        case = build_test_case(ctx, with_trace=self.spec.uses_trace, keep_native=listed)
+        metric.measure(case, _show_indicator=False)
         ev.score = _score_from_metric(metric)
         ev.passed = bool(metric.success) if metric.success is not None else None
         ev.reason = metric.reason
@@ -451,7 +521,10 @@ class LLMJudgeEvaluator(_Evaluator):
         assert self.judge_name is not None  # schema guarantees a judge
         self.judge_label = suite.selection.judges[self.judge_name].label
 
-    def evaluate(self, ctx: EvalContext) -> Evaluation:
+    def cache_key(self, ctx: EvalContext) -> str | None:
+        return _cache_key(self, self.config.model_dump(mode="json"), ctx, False, frozenset())
+
+    def evaluate(self, ctx: EvalContext, cancel: threading.Event | None = None) -> Evaluation:
         ev = Evaluation(
             metric=self.name,
             engine=self.engine,
@@ -484,6 +557,110 @@ class LLMJudgeEvaluator(_Evaluator):
         ev.passed = _passes(self.config.direction, ev.score, self.config.threshold)
         ev.reason = metric.reason
         return ev
+
+
+# --- judge cache ------------------------------------------------------------------------
+
+
+def _cache_key(
+    evaluator: _Evaluator,
+    metric_config: dict[str, Any],
+    ctx: EvalContext,
+    with_trace: bool,
+    keep_native: frozenset[str],
+) -> str:
+    """A hash of everything the judge sees and how it is asked; never the API key."""
+
+    suite: EvaluatorSuite = evaluator.suite  # type: ignore[attr-defined]
+    judge = suite.selection.judges[evaluator.judge_name]  # type: ignore[index]
+    ref = ctx.reference
+    payload = {
+        "metric": evaluator.name,
+        "config": metric_config,
+        "judge": judge.model_dump(
+            mode="json", exclude={"api_key", "api_key_env", "timeout_seconds", "max_concurrency"}
+        ),
+        "deepeval": _deepeval_version(),
+        "input": ctx.task.query,
+        "actual_output": ctx.final_output or "",
+        "reference": ref.model_dump(mode="json"),
+        "tools_called": [
+            [_call_name(t, keep_native), t.arguments, t.result_preview] for t in ctx.tool_calls
+        ],
+        "trace": trace_for_judge(ctx) if with_trace else None,
+    }
+    blob = json.dumps(payload, sort_keys=True, default=str, ensure_ascii=False)
+    return hashlib.sha256(blob.encode("utf-8")).hexdigest()
+
+
+def _deepeval_version() -> str | None:
+    try:
+        from importlib.metadata import version
+
+        return version("deepeval")
+    except Exception:
+        return None
+
+
+def _threshold(evaluator: _Evaluator) -> float | None:
+    if hasattr(evaluator, "threshold"):
+        return evaluator.threshold  # type: ignore[no-any-return]
+    return getattr(getattr(evaluator, "config", None), "threshold", None)
+
+
+_slots_lock = threading.Lock()
+_judge_slot_registry: dict[tuple[Any, ...], threading.BoundedSemaphore] = {}
+
+
+def _judge_slots(judge: JudgeConfig) -> threading.BoundedSemaphore:
+    key = (enum_text(judge.provider), judge.model, judge.base_url, judge.max_concurrency)
+    with _slots_lock:
+        if key not in _judge_slot_registry:
+            _judge_slot_registry[key] = threading.BoundedSemaphore(judge.max_concurrency)
+        return _judge_slot_registry[key]
+
+
+class JudgeCache:
+    """Judge scores by cache key, in one SQLite file shared by all runs."""
+
+    def __init__(self, path: Path) -> None:
+        self.path = path
+        self._lock = threading.Lock()
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with self._lock, self._db() as db:
+            db.execute(
+                "CREATE TABLE IF NOT EXISTS judge_scores (key TEXT PRIMARY KEY, metric TEXT, "
+                "score REAL, passed INTEGER, reason TEXT, created REAL)"
+            )
+
+    @contextlib.contextmanager
+    def _db(self) -> Iterator[sqlite3.Connection]:
+        db = sqlite3.connect(self.path, timeout=30)
+        try:
+            yield db
+            db.commit()
+        finally:
+            db.close()
+
+    def get(self, key: str) -> tuple[float, bool | None, str | None] | None:
+        with self._lock, self._db() as db:
+            row = db.execute(
+                "SELECT score, passed, reason FROM judge_scores WHERE key = ?", (key,)
+            ).fetchone()
+        if row is None:
+            return None
+        score, passed, reason = row
+        return float(score), (None if passed is None else bool(passed)), reason
+
+    def put(self, key: str, ev: Evaluation) -> None:
+        if ev.score is None or ev.error or ev.skipped:
+            return
+        passed = None if ev.passed is None else int(ev.passed)
+        with self._lock, self._db() as db:
+            db.execute(
+                "INSERT OR REPLACE INTO judge_scores VALUES (?, ?, ?, ?, ?, ?)",
+                (key, ev.metric, ev.score, passed, ev.reason, time.time()),
+            )
 
 
 # --- loading code metrics ---------------------------------------------------------------
@@ -534,6 +711,10 @@ class EvaluatorSuite:
         self._api_keys: dict[str, str | None] = {}
         self._judges: dict[str, Any] = {}
         self._lock = threading.Lock()
+        self.cache: JudgeCache | None = None  # set by the runner when metrics.judge_cache
+        # Per judge: how many metrics may wait on it at once, shared by every suite in this
+        # process, so a call left running by an earlier run still counts.
+        self._slots = {name: _judge_slots(judge) for name, judge in selection.judges.items()}
 
     @classmethod
     def build(cls, selection: MetricSelection, base_dir: Path) -> EvaluatorSuite:
@@ -549,7 +730,8 @@ class EvaluatorSuite:
                 config = selection.custom[short]
                 if isinstance(config, CodeMetricConfig):
                     func = load_code_metric(config.function, base_dir)
-                    suite.evaluators.append(CodeEvaluator(metric, config, func))
+                    workers = CodeMetricWorkers(config.function, base_dir)
+                    suite.evaluators.append(CodeEvaluator(metric, config, func, workers))
                 else:
                     suite.evaluators.append(LLMJudgeEvaluator(suite, short, config))
                     needs_deepeval = True
@@ -593,6 +775,92 @@ class EvaluatorSuite:
             text = text[:_MAX_REASON_CHARS] + "…"
         return text
 
+    def close(self) -> None:
+        """Stop code-metric worker processes."""
+
+        for evaluator in self.evaluators:
+            workers = getattr(evaluator, "workers", None)
+            if workers is not None:
+                workers.close()
+
+    def _cached(
+        self, evaluator: _Evaluator, ctx: EvalContext
+    ) -> tuple[str | None, Evaluation | None]:
+        if self.cache is None:
+            return None, None
+        try:
+            key = evaluator.cache_key(ctx)
+            hit = self.cache.get(key) if key else None
+        except Exception:  # a cache problem never costs a score
+            return None, None
+        if hit is None:
+            return key, None
+        score, passed, reason = hit
+        return key, Evaluation(
+            metric=evaluator.name,
+            engine=evaluator.engine,
+            score=score,
+            passed=passed,
+            threshold=_threshold(evaluator),
+            reason=reason,
+            judge=evaluator.judge_label,
+            cached=True,
+        )
+
+    def _judge_job(
+        self, evaluator: _Evaluator, ctx: EvalContext, cancel: threading.Event | None
+    ) -> dict[str, Any]:
+        """Score one judge metric on a daemon thread; the caller enforces the deadline.
+
+        The deadline (the judge's timeout_seconds) counts from now, so time spent waiting
+        for a judge slot counts too: a judge stuck on an earlier call can't stall this one.
+        A job past its deadline never starts its call.
+        """
+
+        judge = self.selection.judges[evaluator.judge_name]  # type: ignore[index]
+        job: dict[str, Any] = {
+            "done": threading.Event(),
+            "expired": threading.Event(),
+            "deadline": time.monotonic() + judge.timeout_seconds,
+            "limit": judge.timeout_seconds,
+            "finished": None,
+            "ev": None,
+        }
+        slot = self._slots.get(evaluator.judge_name or "")
+
+        def work() -> None:
+            try:
+                if slot is not None:
+                    while not slot.acquire(timeout=0.2):
+                        if job["expired"].is_set() or (cancel is not None and cancel.is_set()):
+                            return
+                try:
+                    if job["expired"].is_set():
+                        return
+                    job["ev"] = self._run_one(evaluator, ctx, cancel)
+                    job["finished"] = time.monotonic()
+                finally:
+                    if slot is not None:
+                        slot.release()
+            finally:
+                job["done"].set()
+
+        threading.Thread(target=work, name=f"judge-{evaluator.name}", daemon=True).start()
+        return job
+
+    def _run_one(
+        self, evaluator: _Evaluator, ctx: EvalContext, cancel: threading.Event | None
+    ) -> Evaluation:
+        try:
+            return evaluator.evaluate(ctx, cancel)
+        except Exception as exc:  # judge unreachable, bad JSON, missing package...
+            return Evaluation(
+                metric=evaluator.name,
+                engine=evaluator.engine,
+                judge=evaluator.judge_label,
+                error=f"{type(exc).__name__}: {exc}",
+            )
+
     def evaluate(
         self,
         ctx: EvalContext,
@@ -600,25 +868,72 @@ class EvaluatorSuite:
         parent: SpanHandle,
         cancel: threading.Event | None = None,
     ) -> dict[str, MetricScore]:
-        scores: dict[str, MetricScore] = {}
+        """Score every metric. Judge metrics run at once (bounded per judge, each under its
+        judge's timeout_seconds); code metrics run in worker processes under their own."""
+
+        results: dict[str, Evaluation] = {}
+        keys: dict[str, str | None] = {}
+        jobs: dict[str, dict[str, Any]] = {}
+        spans = {
+            e.name: recorder.start_span(e.name, SpanKind.EVALUATOR, parent=parent)
+            for e in self.evaluators
+        }
         for evaluator in self.evaluators:
-            span = recorder.start_span(evaluator.name, SpanKind.EVALUATOR, parent=parent)
             if cancel is not None and cancel.is_set():
-                ev = Evaluation(
+                results[evaluator.name] = Evaluation(
                     metric=evaluator.name, engine=evaluator.engine, skipped="run cancelled"
                 )
-            else:
-                try:
-                    ev = evaluator.evaluate(ctx)
-                except Exception as exc:  # judge unreachable, bad JSON, missing package...
+            elif evaluator.judge_name:
+                keys[evaluator.name], hit = self._cached(evaluator, ctx)
+                if hit is not None:
+                    results[evaluator.name] = hit
+                else:
+                    jobs[evaluator.name] = self._judge_job(evaluator, ctx, cancel)
+        for evaluator in self.evaluators:  # code metrics, while the judges work
+            if evaluator.name not in results and evaluator.name not in jobs:
+                results[evaluator.name] = self._run_one(evaluator, ctx, cancel)
+        by_name = {e.name: e for e in self.evaluators}
+        while jobs:
+            for name, job in list(jobs.items()):
+                evaluator = by_name[name]
+                finished = job["finished"]
+                if (
+                    job["done"].is_set()
+                    and job["ev"] is not None
+                    and (finished is not None and finished <= job["deadline"])
+                ):
+                    ev = job["ev"]
+                    # Scrubbed before it is stored: a key rotated later must not leak back.
+                    ev.reason = self.scrub(ev.reason)
+                    ev.error = self.scrub(ev.error)
+                    if keys.get(name) and self.cache is not None:
+                        with contextlib.suppress(Exception):
+                            self.cache.put(keys[name], ev)
+                elif cancel is not None and cancel.is_set():
+                    job["expired"].set()
+                    ev = Evaluation(metric=name, engine=evaluator.engine, skipped="run cancelled")
+                elif job["done"].is_set() or time.monotonic() > job["deadline"]:
+                    # Too late (or it never got a judge slot in time): an error, not a score.
+                    # A call still going is left on its daemon thread; its slot frees on return.
+                    job["expired"].set()
                     ev = Evaluation(
-                        metric=evaluator.name,
+                        metric=name,
                         engine=evaluator.engine,
                         judge=evaluator.judge_label,
-                        error=f"{type(exc).__name__}: {exc}",
+                        error=f"judge timed out after {job['limit']:g}s",
                     )
+                else:
+                    continue
+                results[name] = ev
+                del jobs[name]
+            if jobs:
+                next(iter(jobs.values()))["done"].wait(0.1)
+        scores: dict[str, MetricScore] = {}
+        for evaluator in self.evaluators:
+            ev = results[evaluator.name]
             ev.reason = self.scrub(ev.reason)
             ev.error = self.scrub(ev.error)
+            span = spans[evaluator.name]
             span.detail = ev.to_detail()
             if ev.error:
                 span.fail(ev.error)

@@ -224,10 +224,21 @@ class OpenClawJsonIngestor:
             provider=data.get("provider"),
             model=self.model,
             output_preview=self.recorder.policy.preview(self.final_output),
-            input_tokens=_int(_first(usage, "input", "inputTokens", "input_tokens",
-                                     "promptTokens", "prompt_tokens")),
-            output_tokens=_int(_first(usage, "output", "outputTokens", "output_tokens",
-                                      "completionTokens", "completion_tokens")),
+            input_tokens=_int(
+                _first(
+                    usage, "input", "inputTokens", "input_tokens", "promptTokens", "prompt_tokens"
+                )
+            ),
+            output_tokens=_int(
+                _first(
+                    usage,
+                    "output",
+                    "outputTokens",
+                    "output_tokens",
+                    "completionTokens",
+                    "completion_tokens",
+                )
+            ),
         )
         span.attributes["aggregate"] = "OpenClaw reports one summary per run, not per call"
         if isinstance(data.get("toolSummary"), dict):

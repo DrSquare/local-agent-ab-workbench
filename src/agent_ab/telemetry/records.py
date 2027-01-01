@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from datetime import datetime
 from enum import Enum
-from typing import Any
+from typing import Any, Literal
 
 from pydantic import Field
 
@@ -97,6 +97,8 @@ class MetricValue(StrictBaseModel):
     unit: str | None = None
     source: str | None = None
     errors: int = Field(default=0, ge=0, description="task runs where the evaluator failed")
+    ci_low: float | None = Field(default=None, description="bootstrap interval, n >= 2")
+    ci_high: float | None = None
 
 
 class GateResult(StrictBaseModel):
@@ -104,7 +106,27 @@ class GateResult(StrictBaseModel):
     threshold: float
     direction: str
     value: float | None
-    passed: bool
+    passed: bool = Field(description="true only when status is pass")
+    status: Literal["pass", "fail", "inconclusive"] | None = None
+    n: int = Field(default=0, ge=0)
+    reason: str | None = None
+
+
+class MetricComparison(StrictBaseModel):
+    """Candidate minus baseline on one metric, with its uncertainty."""
+
+    metric: str
+    delta: float | None = None
+    ci_low: float | None = None
+    ci_high: float | None = None
+    method: Literal["paired", "unpaired"] | None = Field(
+        default=None,
+        description="paired: same task and repetition on both sides; else independent groups",
+    )
+    n_pairs: int = Field(default=0, ge=0)
+    p_value: float | None = Field(
+        default=None, description="exact McNemar test on paired task success (task_success only)"
+    )
 
 
 class VariantSummary(StrictBaseModel):
@@ -114,6 +136,7 @@ class VariantSummary(StrictBaseModel):
     metrics: dict[str, MetricValue] = Field(default_factory=dict)
     gates: list[GateResult] = Field(default_factory=list)
     gates_passed: bool = True
+    gates_status: Literal["pass", "fail", "inconclusive"] | None = None
 
 
 class RunSummary(StrictBaseModel):
@@ -125,4 +148,8 @@ class RunSummary(StrictBaseModel):
     variants: dict[str, VariantSummary] = Field(default_factory=dict)
     primary_delta: float | None = Field(
         default=None, description="candidate minus baseline on the primary metric"
+    )
+    confidence: float | None = None
+    comparisons: dict[str, MetricComparison] = Field(
+        default_factory=dict, description="candidate minus baseline on every selected metric"
     )

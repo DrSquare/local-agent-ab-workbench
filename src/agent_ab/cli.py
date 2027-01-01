@@ -199,11 +199,19 @@ def _variant_rows(experiment, prompts, base_dir: Path, notes: list[str]) -> list
         else:
             tool_text = "harness defaults"
         rows.append(
-            (f"Agent {vid}", f"{profile.id if profile else 'command'} · {where} · tools: {tool_text}")
+            (
+                f"Agent {vid}",
+                f"{profile.id if profile else 'command'} · {where} · tools: {tool_text}",
+            )
         )
         argv = preview_command(
-            profile, variant.command, variant.harness_options, tools,
-            model.name, str(model.provider), model.endpoint,
+            profile,
+            variant.command,
+            variant.harness_options,
+            tools,
+            model.name,
+            str(model.provider),
+            model.endpoint,
         )
         rows.append((f"Command {vid}", " ".join(argv)))
         if tools.dropped:
@@ -257,10 +265,42 @@ def harnesses_command(
         profile = load_harness(key, Path.cwd())
         tools = f"{profile.tools.mode}: {', '.join(profile.tools.native)}" if profile.tools else "-"
         table.add_row(
-            Text(profile.id, style="accent"), str(profile.output), tools,
+            Text(profile.id, style="accent"),
+            str(profile.output),
+            tools,
             profile.description or "",
         )
     console.print(table)
+
+
+@app.command("doctor")
+def doctor_command(
+    path: Annotated[Path, typer.Argument(help="Path to experiment YAML.")],
+) -> None:
+    """Check that each variant's agent, sandbox and model endpoint are ready to run."""
+
+    from agent_ab.runner.doctor import diagnose
+
+    try:
+        checks = diagnose(path)
+    except ConfigLoadError as exc:
+        failure("Doctor", str(exc))
+        raise typer.Exit(code=1) from exc
+    table = data_table(f"Doctor: {path}", ["Variant", "Check", "Status", "Detail"], wide="Detail")
+    styles = {"ok": "ok", "warn": "warn", "fail": "error"}
+    for check in checks:
+        table.add_row(
+            Text(check.variant, style="accent"),
+            check.name,
+            Text(check.status.upper(), style=styles[check.status]),
+            Text(check.detail),
+        )
+    console.print(table)
+    failed = sum(c.status == "fail" for c in checks)
+    warned = sum(c.status == "warn" for c in checks)
+    console.print(Text(f"{failed} failed, {warned} warnings, {len(checks)} checks"))
+    if failed:
+        raise typer.Exit(code=1)
 
 
 @app.command("render-prompt")
@@ -382,19 +422,39 @@ def _print_summary(summary) -> None:
             else:
                 cells.append(f"{value:,.2f}")
         table.add_row(name, *cells)
+    labels = {"pass": "passed", "fail": "FAILED", "inconclusive": "INCONCLUSIVE"}
     gates = [
         "gates",
-        *("passed" if summary.variants[v].gates_passed else "FAILED" for v in variants),
+        *(
+            labels.get(
+                summary.variants[v].gates_status or "",
+                "passed" if summary.variants[v].gates_passed else "FAILED",
+            )
+            for v in variants
+        ),
     ]
     table.add_row(*gates)
     console.print(table)
+    for v in variants:
+        for gate in summary.variants[v].gates:
+            if gate.status == "inconclusive":
+                console.print(Text(f"{v} gate {gate.metric} inconclusive: {gate.reason}"))
     if summary.primary_delta is not None:
-        console.print(
-            Text(
-                f"{summary.primary_metric}: {summary.candidate_variant} - "
-                f"{summary.baseline_variant} = {summary.primary_delta:+.3f}"
-            )
+        line = (
+            f"{summary.primary_metric}: {summary.candidate_variant} - "
+            f"{summary.baseline_variant} = {summary.primary_delta:+.3f}"
         )
+        comparison = summary.comparisons.get(summary.primary_metric)
+        if comparison is not None and comparison.ci_low is not None:
+            confidence = summary.confidence or 0.95
+            line += (
+                f"  ({confidence:.0%} interval {comparison.ci_low:+.3f} to "
+                f"{comparison.ci_high:+.3f}, {comparison.method}"
+            )
+            if comparison.p_value is not None:
+                line += f", McNemar p={comparison.p_value:.3g}"
+            line += ")"
+        console.print(Text(line))
 
 
 @app.command("runs")
@@ -471,6 +531,13 @@ def serve_command(
     open_browser: Annotated[
         bool, typer.Option("--open/--no-open", help="Open the GUI in a browser.")
     ] = False,
+    token: Annotated[
+        str | None,
+        typer.Option(
+            envvar="AGENT_AB_TOKEN",
+            help="API access token (default: a new random one per launch).",
+        ),
+    ] = None,
 ) -> None:
     """Serve the workbench GUI and local API on http://127.0.0.1 only."""
 
@@ -482,14 +549,24 @@ def serve_command(
         failure("Serve", "the GUI needs extra packages: pip install -e '.[gui]'")
         raise typer.Exit(code=1) from exc
 
-    url = f"http://127.0.0.1:{port}"
-    console.print(Text(f"Agent A/B Workbench at {url}  (Ctrl+C to stop)"))
+    from agent_ab.server.security import new_token
+
+    token = token or new_token()
+    from urllib.parse import quote
+
+    url = f"http://127.0.0.1:{port}/?token={quote(token, safe='')}"
+    console.print(Text(f"Agent A/B Workbench at {url}  (Ctrl+C to stop)"), soft_wrap=True)
+    console.print(
+        Text("Open this link once per browser; API clients send the token as X-Agent-AB-Token."),
+        soft_wrap=True,
+    )
     if open_browser:
         import threading
         import webbrowser
 
         threading.Timer(1.0, lambda: webbrowser.open(url)).start()
-    uvicorn.run(create_app(project, runs_dir), host="127.0.0.1", port=port, log_level="warning")
+    app_ = create_app(project, runs_dir, token=token)
+    uvicorn.run(app_, host="127.0.0.1", port=port, log_level="warning")
 
 
 def _is_closed_pipe(exc: OSError) -> bool:

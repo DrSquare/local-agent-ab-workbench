@@ -31,12 +31,23 @@ async function api(path, options = {}) {
   const res = await fetch(path, init);
   let payload = null;
   try { payload = await res.json(); } catch { payload = null; }
+  if (res.status === 401) showAuthHelp();
   if (!res.ok) {
     let detail = payload && payload.detail;
     if (Array.isArray(detail)) detail = detail.map((d) => `${(d.loc || []).join(".")}: ${d.msg}`).join("; ");
     throw new Error(detail || `${res.status} ${res.statusText}`);
   }
   return payload;
+}
+
+// Shown once when the API refuses the browser: it was opened without the token link.
+function showAuthHelp() {
+  if (document.getElementById("auth-help")) return;
+  // On <body>, outside #app, so page re-renders don't remove it.
+  document.body.append(h("div", { id: "auth-help", class: "card stack auth-help", role: "alert" },
+    h("h2", {}, "Access token needed"),
+    h("div", {}, "This workbench only answers browsers that opened the link printed by ", h("code", {}, "agent-ab serve"),
+      " (it ends in ", h("code", {}, "/?token=…"), "). Open that link once and this page will work.")));
 }
 
 function toast(message, kind = "info") {
@@ -216,6 +227,8 @@ function primaryCells(summary) {
   ];
 }
 
+// p-values keep their size: 0.0000019 must not print as 0.00.
+function fmtP(p) { return p < 0.001 ? "<0.001" : Number(p.toPrecision(2)).toString(); }
 function signed(delta, f) { return `${delta > 0 ? "+" : delta < 0 ? "−" : "±"}${f(Math.abs(delta))}`; }
 function deltaClass(delta, direction) {
   if (!delta || direction === "observe") return "";
@@ -320,22 +333,38 @@ function summaryCard(summary, specs, variants) {
       return h("td", { class: "num", title }, m ? f(m.value) : "—", m && m.errors ? h("span", { class: "worse small" }, " !") : null);
     });
     let delta = null;
+    const cmp = compare && summary.comparisons ? summary.comparisons[name] : null;
     if (compare) {
       const b = summary.variants[base].metrics[name];
       const c = summary.variants[cand].metrics[name];
       if (b && c && b.value !== null && c.value !== null) delta = c.value - b.value;
     }
+    const interval = cmp && cmp.ci_low !== null && cmp.ci_low !== undefined
+      ? `${signed(cmp.ci_low, f)} to ${signed(cmp.ci_high, f)}` : "—";
+    const intervalTitle = cmp && cmp.method
+      ? `${cmp.method === "paired" ? `paired over ${cmp.n_pairs} task runs` : "unpaired groups"}${cmp.p_value !== null && cmp.p_value !== undefined ? `; McNemar p = ${fmtP(cmp.p_value)}` : ""}`
+      : "no interval: needs at least two task runs per variant";
     return h("tr", {},
       h("td", {}, name, name === summary.primary_metric ? h("span", {}, " ", badge("primary", "info")) : null),
       h("td", { class: "muted small" }, spec.direction || ""),
       cells,
-      compare ? h("td", { class: `num ${deltaClass(delta, spec.direction)}` }, delta === null ? "—" : signed(delta, f)) : null);
+      compare ? h("td", { class: `num ${deltaClass(delta, spec.direction)}` }, delta === null ? "—" : signed(delta, f)) : null,
+      compare ? h("td", { class: "num muted small", title: intervalTitle }, interval,
+        cmp && cmp.p_value !== null && cmp.p_value !== undefined ? ` · p ${fmtP(cmp.p_value)}` : "") : null);
   });
   const gates = shown.map((v) => {
     const vs = summary.variants[v];
     if (!vs || !vs.gates.length) return null;
-    return h("div", { class: "row" }, h("strong", {}, `${v} gates`), vs.gates_passed ? badge("all passed", "ok") : badge("failed", "error"),
-      vs.gates.map((g) => h("span", { class: `badge ${g.passed ? "ok" : "error"}`, title: `${g.direction}: needs ${g.direction === "minimize" ? "≤" : "≥"} ${g.threshold}` }, `${g.metric} ${g.value === null ? "—" : fmt.num(g.value, 3)} ${g.direction === "minimize" ? "≤" : "≥"} ${g.threshold}`)));
+    const status = vs.gates_status || (vs.gates_passed ? "pass" : "fail");
+    const overall = { pass: badge("all passed", "ok"), fail: badge("failed", "error"), inconclusive: badge("inconclusive", "warn") }[status];
+    return h("div", { class: "row" }, h("strong", {}, `${v} gates`), overall,
+      vs.gates.map((g) => {
+        const gs = g.status || (g.passed ? "pass" : "fail");
+        const kind = { pass: "ok", fail: "error", inconclusive: "warn" }[gs];
+        const needs = `${g.direction}: needs ${g.direction === "minimize" ? "≤" : "≥"} ${g.threshold}; n=${g.n || "?"}`;
+        return h("span", { class: `badge ${kind}`, title: g.reason ? `${needs}. Inconclusive: ${g.reason}` : needs },
+          `${g.metric} ${g.value === null ? "—" : fmt.num(g.value, 3)} ${g.direction === "minimize" ? "≤" : "≥"} ${g.threshold}${gs === "inconclusive" ? " ?" : ""}`);
+      }));
   });
   return h("div", { class: "card stack" },
     h("div", { class: "card-head" }, h("h2", {}, "Variant comparison"),
@@ -343,7 +372,8 @@ function summaryCard(summary, specs, variants) {
     h("div", { class: "table-wrap" }, h("table", {},
       h("thead", {}, h("tr", {}, h("th", {}, "Metric"), h("th", {}, "Goal"),
         shown.map((v) => h("th", { class: "num" }, `${v} · ${(summary.variants[v] && summary.variants[v].label) || ""}`)),
-        compare ? h("th", { class: "num" }, "Δ") : null)),
+        compare ? h("th", { class: "num" }, "Δ") : null,
+        compare ? h("th", { class: "num" }, `${Math.round((summary.confidence || 0.95) * 100)}% interval of Δ`) : null)),
       h("tbody", {}, rows))),
     gates.filter(Boolean));
 }
@@ -567,7 +597,7 @@ function spanDetail(s, t0, trace) {
     out.push(section("Output", jsonBlock(d.output_preview || "(none captured)")));
     if (d.parameters && Object.keys(d.parameters).length) out.push(section("Parameters", jsonBlock(d.parameters)));
   } else if (d.type === "tool_call") {
-    out.push(section("Tool", h("dl", { class: "kv" }, h("dt", {}, "Name"), h("dd", {}, d.tool_name), d.tool_call_id ? [h("dt", {}, "Call id"), h("dd", { class: "mono" }, d.tool_call_id)] : null, h("dt", {}, "Error"), h("dd", {}, d.is_error ? "yes" : "no"))));
+    out.push(section("Tool", h("dl", { class: "kv" }, h("dt", {}, "Name"), h("dd", {}, d.tool_name), d.canonical_name && d.canonical_name !== d.tool_name ? [h("dt", {}, "Workbench name"), h("dd", {}, d.canonical_name)] : null, d.tool_call_id ? [h("dt", {}, "Call id"), h("dd", { class: "mono" }, d.tool_call_id)] : null, h("dt", {}, "Error"), h("dd", {}, d.is_error ? "yes" : "no"))));
     out.push(section("Arguments", jsonBlock(d.arguments)));
     out.push(section("Result", jsonBlock(d.result_preview ?? "(none)")));
   } else if (d.type === "validator") {
@@ -602,7 +632,8 @@ function spanDetail(s, t0, trace) {
       h("dt", {}, "Judge"), h("dd", { class: "mono" }, d.judge || "none"),
       h("dt", {}, "Score"), h("dd", {}, d.score === null || d.score === undefined ? "—" : fmt.num(d.score, 3)),
       h("dt", {}, "Threshold"), h("dd", {}, d.threshold === null || d.threshold === undefined ? "—" : String(d.threshold)),
-      h("dt", {}, "Outcome"), h("dd", {}, outcome))));
+      h("dt", {}, "Outcome"), h("dd", {}, outcome),
+      d.cached ? [h("dt", {}, "Source"), h("dd", {}, "judge cache (same inputs scored before)")] : null)));
     if (d.skipped) out.push(section("Not applicable", jsonBlock(d.skipped)));
     if (d.error) out.push(section("Error", jsonBlock(d.error)));
     if (d.reason) out.push(section("Reason", jsonBlock(d.reason)));
@@ -904,8 +935,15 @@ async function health() {
   const dot = document.getElementById("health-dot");
   const text = document.getElementById("health-text");
   try {
-    await api("/api/health");
-    dot.className = "dot ok"; text.textContent = "Local server connected";
+    const status = await api("/api/health");
+    if (status.authorized === false) {
+      dot.className = "dot bad"; text.textContent = "Connected, no access token";
+      showAuthHelp();
+    } else {
+      dot.className = "dot ok"; text.textContent = "Local server connected";
+      const banner = document.getElementById("auth-help");
+      if (banner) { banner.remove(); route(); }  // access came back (token opened in another tab)
+    }
   } catch {
     dot.className = "dot bad"; text.textContent = "Server unreachable";
   }

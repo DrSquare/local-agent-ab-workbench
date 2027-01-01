@@ -389,12 +389,10 @@ concepts while adapting them to offline desktop-agent traces.
 
 ## Immediate Next Work
 
-1. Add telemetry envelope and span schemas.
-2. Define typed span detail payloads for model calls, tool calls, desktop
-   actions, shell actions, validators, and scoring.
-3. Add JSONL trace writer contracts.
-4. Add SQLite trace index contracts.
-5. Add tests for trace serialization and parent/child ID relationships.
+The review in `docs/REVIEW.md` replaced the list that stood here. Its section 4 orders 12
+steps; steps 1–7 are committed and pushed on branch `review-fixes` (PR #17), step 8 is written but not yet
+reviewed or committed, and steps 9–12 remain. `docs/HANDOFF.md` records the exact state and
+the next actions.
 
 ## References
 

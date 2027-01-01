@@ -90,7 +90,12 @@ class LLMCallDetail(StrictBaseModel):
 
 class ToolCallDetail(StrictBaseModel):
     type: Literal["tool_call"] = "tool_call"
-    tool_name: str = Field(..., min_length=1)
+    tool_name: str = Field(..., min_length=1, description="The name the agent reported.")
+    canonical_name: str | None = Field(
+        default=None,
+        description="The workbench name (shell, read_file, ...) so tool use compares across "
+        "agents; set by the runner from the harness profile.",
+    )
     tool_call_id: str | None = None
     arguments: dict[str, Any] = Field(default_factory=dict)
     result_preview: str | None = None
@@ -143,6 +148,7 @@ class EvaluatorDetail(StrictBaseModel):
     judge: str | None = Field(default=None, description="provider/model; never the API key")
     skipped: str | None = Field(default=None, description="why the metric did not apply")
     error: str | None = None
+    cached: bool = Field(default=False, description="score reused from the judge cache")
 
 
 SpanDetail = Annotated[

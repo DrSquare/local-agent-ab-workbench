@@ -18,6 +18,11 @@ from agent_ab.schemas.common import StrictBaseModel
 
 AGENT_WORKSPACE = "/workspace"
 AGENT_SCRATCH = "/agentab"
+# Created with `docker network create --internal`: containers on it reach each other but
+# have no route to the internet. (On Linux the host keeps an address on its bridge.)
+OFFLINE_NETWORK = "agent-ab-offline"
+# Docker networks that give a container a route to the internet.
+OPEN_NETWORKS = frozenset({"bridge", "host", "default"})
 _ENV_NAME = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 _K8S_NAME = re.compile(r"^[a-z0-9]([-a-z0-9]*[a-z0-9])?$")
 _MEMORY = re.compile(r"^\d+(\.\d+)?[bkmgBKMG]?$")
@@ -63,10 +68,16 @@ class DockerSandbox(StrictBaseModel):
     executable: str = Field(
         default="docker", description="Command prefix: docker, podman, or e.g. wsl docker."
     )
-    network: str = Field(
-        default="bridge",
-        description="none, bridge, host, or a network name. Use an internal network (docker "
-        "network create --internal) to keep the agent off the internet.",
+    network: str | None = Field(
+        default=None,
+        description="none, bridge, host, or a network name. Default: the managed internal "
+        f"network {OFFLINE_NETWORK!r} when the experiment is offline, else bridge. Offline "
+        "experiments refuse bridge and host, and a named network must be internal.",
+    )
+    model_container: str | None = Field(
+        default=None,
+        description="A running container that serves the model (e.g. ollama). Offline runs "
+        "connect it to the agent's internal network and point localhost model URLs at it.",
     )
     host_alias: str | None = Field(
         default="host.docker.internal",
@@ -90,6 +101,16 @@ class DockerSandbox(StrictBaseModel):
     @classmethod
     def env_names_valid(cls, value: dict[str, str]) -> dict[str, str]:
         return _env_names(value)
+
+    @field_validator("extra_args")
+    @classmethod
+    def network_only_via_network_field(cls, value: list[str]) -> list[str]:
+        # A second network here would be attached alongside `network` and bypass the
+        # offline check, so networking is configured in one place only.
+        flags = [a for a in value if a.split("=", 1)[0] in {"--network", "--net"}]
+        if flags:
+            raise ValueError(f"set the network with `network:`, not extra_args {flags}")
+        return value
 
     @field_validator("memory")
     @classmethod

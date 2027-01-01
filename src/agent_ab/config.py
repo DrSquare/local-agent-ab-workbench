@@ -47,7 +47,9 @@ def load_taskpack(path: str | Path) -> TaskPack:
     return load_model(path, TaskPack)
 
 
-def validate_experiment_with_prompts(path: str | Path) -> tuple[ExperimentConfig, dict[str, PromptObject]]:
+def validate_experiment_with_prompts(
+    path: str | Path,
+) -> tuple[ExperimentConfig, dict[str, PromptObject]]:
     """Validate an experiment plus every referenced PromptObject file."""
 
     experiment_path = Path(path)

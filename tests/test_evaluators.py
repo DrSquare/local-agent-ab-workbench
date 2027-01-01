@@ -22,6 +22,10 @@ from agent_ab.schemas.metrics import MetricSelection
 from agent_ab.schemas.task import TaskReference
 from agent_ab.telemetry import TraceStore
 
+TOKEN = "test-token"
+BASE = "http://127.0.0.1:8765"
+AUTH = {"X-Agent-AB-Token": TOKEN}
+
 ROOT = Path(__file__).resolve().parents[1]
 MOCK_EXPERIMENT = ROOT / "experiments" / "demo_mock_ab.yaml"
 FAKE_KEY = "sk-test-not-a-real-key-0123456789"
@@ -433,7 +437,7 @@ def test_api_masks_inline_key_and_saved_candidate_keeps_it(project: Path) -> Non
     }
     data["metrics"]["custom"]["clarity"] = {"type": "llm_judge", "criteria": "Is it clear?"}
     (project / "experiments" / "keyed.yaml").write_text(yaml.safe_dump(data), encoding="utf-8")
-    client = TestClient(create_app(project))
+    client = TestClient(create_app(project, token=TOKEN), base_url=BASE, headers=AUTH)
 
     detail = client.get("/api/experiments/keyed")
     assert detail.status_code == 200, detail.text
@@ -470,7 +474,12 @@ def test_metrics_endpoint_lists_the_deepeval_catalog(project: Path) -> None:
 
     from agent_ab.server.app import create_app
 
-    metrics = {m["name"]: m for m in TestClient(create_app(project)).get("/api/metrics").json()}
+    metrics = {
+        m["name"]: m
+        for m in TestClient(create_app(project, token=TOKEN), base_url=BASE, headers=AUTH)
+        .get("/api/metrics")
+        .json()
+    }
     assert metrics["task_success"]["source"] == "desktop_agent_ab"
     entry = metrics["deepeval.task_completion"]
     assert entry["source"] == "deepeval" and entry["needs_judge"] is True

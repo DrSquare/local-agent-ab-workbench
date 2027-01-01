@@ -2,11 +2,14 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
+from collections.abc import AsyncIterator, Iterable
+from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any
 
-from fastapi import FastAPI, HTTPException, Query
+from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import Field
@@ -31,6 +34,8 @@ from agent_ab.server.playground import (
     view_json,
 )
 from agent_ab.server.runs import RunManager
+from agent_ab.server.security import LOOPBACK_HOSTS, new_token, token_ok
+from agent_ab.server.security import install as install_security
 from agent_ab.telemetry.records import RunKind
 from agent_ab.telemetry.store import TraceStore, TraceStoreError
 
@@ -151,10 +156,28 @@ def _evaluators(experiment: Any) -> list[dict[str, Any]]:
     return out
 
 
-def create_app(project_root: str | Path = ".", runs_dir: str | Path | None = None) -> FastAPI:
+def create_app(
+    project_root: str | Path = ".",
+    runs_dir: str | Path | None = None,
+    *,
+    token: str | None = None,
+    allowed_hosts: Iterable[str] = LOOPBACK_HOSTS,
+) -> FastAPI:
+    """The local API and GUI. ``token`` guards /api (a random one is made if omitted)."""
+
     wb = Workbench(Path(project_root), Path(runs_dir) if runs_dir else None)
-    app = FastAPI(title="Agent A/B Workbench", version="0.2.0", docs_url="/api/docs")
+
+    @asynccontextmanager
+    async def lifespan(_: FastAPI) -> AsyncIterator[None]:
+        yield
+        # Stop runs still going, so the server can exit instead of waiting for them.
+        await asyncio.to_thread(wb.runs.shutdown)
+
+    app = FastAPI(
+        title="Agent A/B Workbench", version="0.2.0", docs_url="/api/docs", lifespan=lifespan
+    )
     app.state.workbench = wb
+    install_security(app, token or new_token(), allowed_hosts)
 
     @app.exception_handler(ConfigLoadError)
     async def config_error(_, exc: ConfigLoadError) -> JSONResponse:
@@ -171,8 +194,17 @@ def create_app(project_root: str | Path = ".", runs_dir: str | Path | None = Non
     # --- meta -----------------------------------------------------------------------
 
     @app.get("/api/health")
-    def health() -> dict[str, Any]:
-        return {"ok": True, "project_root": str(wb.project_root), "runs_dir": str(wb.store.root)}
+    def health(request: Request) -> dict[str, Any]:
+        """Public liveness check; paths only for callers holding the token."""
+
+        if not token_ok(request, app.state.token):
+            return {"ok": True, "authorized": False}
+        return {
+            "ok": True,
+            "authorized": True,
+            "project_root": str(wb.project_root),
+            "runs_dir": str(wb.store.root),
+        }
 
     @app.get("/api/metrics")
     def metrics() -> list[dict[str, Any]]:
