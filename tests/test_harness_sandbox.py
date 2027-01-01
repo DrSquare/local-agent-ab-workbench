@@ -1286,24 +1286,6 @@ def test_a_docker_version_probe_uses_the_variants_daemon(docker_log: Path) -> No
     assert hosts == ["tcp://variant:2375"]
 
 
-def test_a_platform_in_extra_args_reaches_the_pull_and_the_run_keeps_the_tag(
-    tmp_path: Path, docker_log: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    monkeypatch.setenv("FAKE_DOCKER_NO_IMAGE", "1")
-    path = _experiment(
-        tmp_path,
-        ENDPOINT_AGENT,
-        sandbox={"type": "docker", "image": "agent", "extra_args": ["--platform", "linux/amd64"]},
-        offline=False,
-    )
-    result, _, _ = _run(path, tmp_path)
-    assert result.task_success, result.error
-    calls = _docker_calls(docker_log)
-    assert ["pull", "--platform", "linux/amd64", "agent"] in calls
-    run = next(c for c in calls if c[0] == "run")
-    assert "agent" in run and run[run.index("--pull") + 1] == "missing"
-
-
 def test_a_slow_image_pull_stops_on_cancel(
     tmp_path: Path, docker_log: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -1331,7 +1313,29 @@ def test_a_slow_image_pull_stops_on_cancel(
     assert result.error == "docker pull agent cancelled"
 
 
-def test_pull_never_holds_when_a_platform_keeps_the_tag(tmp_path: Path, docker_log: Path) -> None:
+def test_a_platform_in_extra_args_reaches_the_pull(
+    tmp_path: Path, docker_log: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("FAKE_DOCKER_PLATFORM", "linux/arm64")  # the local image is arm64
+    path = _experiment(
+        tmp_path,
+        ENDPOINT_AGENT,
+        sandbox={"type": "docker", "image": "agent", "extra_args": ["--platform", "linux/amd64"]},
+        offline=False,
+    )
+    result, trace, _ = _run(path, tmp_path)
+    assert result.task_success, result.error
+    calls = _docker_calls(docker_log)
+    assert ["pull", "--platform", "linux/amd64", "agent"] in calls
+    run = next(c for c in calls if c[0] == "run")
+    assert "sha256:" + "ab" * 32 in run  # the amd64 image, pinned by id
+    assert run[run.index("--pull") + 1] == "never"
+
+
+def test_pull_never_refuses_an_image_built_for_another_platform(
+    tmp_path: Path, docker_log: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("FAKE_DOCKER_PLATFORM", "linux/arm64")
     path = _experiment(
         tmp_path,
         ENDPOINT_AGENT,
@@ -1339,24 +1343,22 @@ def test_pull_never_holds_when_a_platform_keeps_the_tag(tmp_path: Path, docker_l
             "type": "docker",
             "image": "agent",
             "pull": "never",
-            "extra_args": ["--platform", "linux/amd64"],
+            "extra_args": ["--platform=linux/amd64"],
         },
         offline=False,
     )
     result, _, _ = _run(path, tmp_path)
-    assert result.task_success, result.error
-    run = next(c for c in _docker_calls(docker_log) if c[0] == "run")
-    assert run[run.index("--pull") + 1] == "never"
+    assert result.error == "image agent is not present for linux/amd64 (pull: never)"
+    assert not any(c[0] in {"pull", "run"} for c in _docker_calls(docker_log))
 
 
-def test_docker_default_platform_also_keeps_the_tag(
+def test_docker_default_platform_is_honoured_too(
     tmp_path: Path, docker_log: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    monkeypatch.setenv("DOCKER_DEFAULT_PLATFORM", "linux/arm64")
+    monkeypatch.setenv("DOCKER_DEFAULT_PLATFORM", "linux/arm64")  # local image: amd64
     path = _experiment(
         tmp_path, ENDPOINT_AGENT, sandbox={"type": "docker", "image": "agent"}, offline=False
     )
     result, _, _ = _run(path, tmp_path)
     assert result.task_success, result.error
-    run = next(c for c in _docker_calls(docker_log) if c[0] == "run")
-    assert "agent" in run and not any(a.startswith("sha256:") for a in run)
+    assert ["pull", "--platform", "linux/arm64", "agent"] in _docker_calls(docker_log)

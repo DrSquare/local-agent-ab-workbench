@@ -38,9 +38,10 @@ if args[0] == "pull":
         import time
 
         time.sleep(60)
-    if os.environ.get("FAKE_DOCKER_NO_IMAGE"):  # the pull brings the image in
-        os.environ.pop("FAKE_DOCKER_NO_IMAGE")
-        open(os.environ["FAKE_DOCKER_LOG"] + ".pulled", "w").close()
+    open(os.environ["FAKE_DOCKER_LOG"] + ".pulled", "w").close()  # the pull brings it in
+    if "--platform" in args:
+        with open(os.environ["FAKE_DOCKER_LOG"] + ".pulled_platform", "w") as handle:
+            handle.write(args[args.index("--platform") + 1])
     sys.exit(0)
 if args[0] == "version":
     print("27.0.0")
@@ -53,7 +54,12 @@ if args[:2] == ["image", "inspect"] and os.environ.get("FAKE_DOCKER_NO_IMAGE") a
     print(f"Error: No such image: {args[-1]}", file=sys.stderr)
     sys.exit(1)
 if args[:2] == ["image", "inspect"]:  # image id and repo digests
-    print("sha256:" + "ab" * 32 + " " + json.dumps(["example/agent@sha256:" + "cd" * 32]))
+    built_for = os.environ.get("FAKE_DOCKER_PLATFORM", "linux/amd64")
+    if pulled and os.path.exists(os.environ["FAKE_DOCKER_LOG"] + ".pulled_platform"):
+        with open(os.environ["FAKE_DOCKER_LOG"] + ".pulled_platform") as handle:
+            built_for = handle.read() or built_for
+    digests = json.dumps(["example/agent@sha256:" + "cd" * 32])
+    print("sha256:" + "ab" * 32 + " " + built_for + " " + digests)
     sys.exit(0)
 if args[0] == "network":
     state_file = os.environ["FAKE_DOCKER_LOG"] + ".networks.json"

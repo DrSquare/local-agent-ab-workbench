@@ -293,8 +293,7 @@ class DockerRunSandbox(_ContainerPaths):
         # Run the image id resolved in prepare(), so the build recorded is the one that ran
         # even if the tag moves meanwhile; it is local by then, so never pull.
         image = self._image_id or c.image
-        pull = "never" if self._image_id or c.pull == "never" else "missing"
-        cmd += ["--network", self.network, "--pull", pull]
+        cmd += ["--network", self.network, "--pull", "never" if self._image_id else c.pull]
         if c.host_alias and not self.internal and self.network not in {"none", "host"}:
             cmd += ["--add-host", f"{c.host_alias}:host-gateway"]
         cmd += ["-v", f"{self.workspace.resolve()}:{AGENT_WORKSPACE}"]
@@ -335,15 +334,23 @@ class DockerRunSandbox(_ContainerPaths):
         if self._docker:
             self._docker_cmd("rm", "-f", self.name)
 
-    def _inspect_image(self) -> tuple[str, list[str]] | None:
-        """(image id, repo digests) of the local image, or None if it isn't local."""
+    def _inspect_image(self, platform: str | None = None) -> tuple[str, list[str]] | None:
+        """(image id, repo digests) of the local image, or None if it isn't local (or, when
+        a platform is asked for, is built for another one)."""
 
         done = self._docker_cmd(
-            "image", "inspect", "--format", "{{.Id}} {{json .RepoDigests}}", self.config.image
+            "image",
+            "inspect",
+            "--format",
+            "{{.Id}} {{.Os}}/{{.Architecture}} {{json .RepoDigests}}",
+            self.config.image,
         )
         if done.returncode != 0 or not done.stdout.strip():
             return None
-        image_id, _, repo = done.stdout.strip().partition(" ")
+        image_id, _, rest = done.stdout.strip().partition(" ")
+        built_for, _, repo = rest.partition(" ")
+        if platform and built_for.lower() != "/".join(platform.lower().split("/")[:2]):
+            return None
         try:
             digests = json.loads(repo) if repo else []
         except ValueError:
@@ -396,22 +403,21 @@ class DockerRunSandbox(_ContainerPaths):
     def _resolve_image(self) -> None:
         """Pull as `pull:` says, then pin the run to the image id and note its digest.
 
-        With a --platform in extra_args the run keeps the tag (and that flag), since a
-        tag can hold several platforms and the id read here is only one of them.
+        With a --platform in extra_args (or DOCKER_DEFAULT_PLATFORM) the local image must be
+        built for that platform; otherwise it is pulled for it, or the run fails.
         """
 
         c = self.config
         platform = self._platform()
-        found = None if c.pull == "always" else self._inspect_image()
+        found = None if c.pull == "always" else self._inspect_image(platform)
         if found is None and c.pull != "never":
             self._pull(platform)
-            found = self._inspect_image()
+            found = self._inspect_image(platform)
         if found is None:
-            raise SandboxError(f"image {c.image} is not present (pull: {c.pull})")
-        image_id, digests = found
-        self.image_digest = digests[0] if digests else image_id
-        if platform is None:
-            self._image_id = image_id
+            wanted = f" for {platform}" if platform else ""
+            raise SandboxError(f"image {c.image} is not present{wanted} (pull: {c.pull})")
+        self._image_id, digests = found
+        self.image_digest = digests[0] if digests else self._image_id
 
     def describe(self) -> dict[str, Any]:
         return {
