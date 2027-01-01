@@ -20,7 +20,7 @@ from agent_ab.config import resolve_variant_harnesses, validate_experiment_bundl
 from agent_ab.runner.adapters import AdapterContext, AdapterOutcome, get_adapter
 from agent_ab.runner.agent_info import client_env, probe_version, verified_mismatch
 from agent_ab.runner.clock import RunClock
-from agent_ab.runner.evaluators import EvalContext, EvaluatorSuite
+from agent_ab.runner.evaluators import EvalContext, EvaluatorSuite, JudgeCache
 from agent_ab.runner.metrics import summarize
 from agent_ab.runner.validators import run_validator
 from agent_ab.schemas.common import (
@@ -159,6 +159,8 @@ class ExperimentRunner:
         # Fast checks only (code metrics load, deepeval installed, API keys present);
         # deepeval itself is imported on the first evaluation.
         self.evaluators = EvaluatorSuite.build(experiment.metrics, self.base_dir)
+        if experiment.metrics.judge_cache:
+            self.evaluators.cache = JudgeCache(store.root / "judge_cache.sqlite")
         self.harnesses = {
             vid: profile
             for vid, (profile, _) in resolve_variant_harnesses(
@@ -355,6 +357,7 @@ class ExperimentRunner:
             info.error = f"{type(exc).__name__}: {exc}"
             raise
         finally:
+            self.evaluators.close()  # code-metric worker processes
             info.ended_at = datetime.now(UTC)
             self.store.save_run(info)
         summary = summarize(info.run_id, self.experiment, results)

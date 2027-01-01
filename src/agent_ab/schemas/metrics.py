@@ -453,6 +453,11 @@ class MetricSelection(StrictBaseModel):
         default_factory=dict,
         description="Optional metric thresholds, e.g. task_success: 0.85.",
     )
+    judge_cache: bool = Field(
+        default=True,
+        description="Reuse a judge's score when the same metric, judge and inputs come again "
+        "(runs/judge_cache.sqlite). Turn off to always ask the judge.",
+    )
     gate_min_n: int = Field(
         default=1,
         ge=1,

@@ -266,19 +266,20 @@ maintainability.
 
 ## 4. Suggested order
 
-| Step | Work | Size | Addresses |
-|---|---|---|---|
-| 1 | Host/Origin checks and a launch token on the local API | S | H1 |
-| 2 | CI on Linux and Windows with `pytest-timeout`; `ruff format` everywhere | S | L2 |
-| 3 | Offline Docker default: managed internal network; reject `bridge` when offline | M | H3 |
-| 4 | Canonical tool names on spans, used by metrics and the safety scan | M | H4, M8 |
-| 5 | Confidence intervals, a paired success test, `inconclusive` gates, `min_n` | M | M1 |
-| 6 | Enforce `max_steps_per_task` from live events; parallel runner (`max_parallelism`) | M | H2, M5 |
-| 7 | `agent-ab doctor`; agent version and image digest in traces; `kind` + Docker CI job | M | M3, M6, L6 |
-| 8 | Evaluator subprocess timeouts, concurrency, judge-result cache | M | M4 |
-| 9 | Secret hygiene: drop `mounts/` from kept logs, env key warnings | S | M7 |
-| 10 | Harness `parameters:` mapping; per-run pi `models.json` | M | M2 |
-| 11 | Module 11 enforcement: refuse unsandboxed real agents, live command and path policy | L | H2 |
-| 12 | OTLP ingest, then `local_http` adapter | L | Section 3 |
+| Step | Work | Size | Addresses | Status |
+|---|---|---|---|---|
+| 1 | Host/Origin checks and a launch token on the local API | S | H1 | done (`de2383a`) |
+| 2 | CI on Linux and Windows with `pytest-timeout`; `ruff format` everywhere | S | L2 | done (`90d3b19`, `204b746`) |
+| 3 | Offline Docker default: managed internal network; reject `bridge` when offline | M | H3 | done (`05d9b43`) |
+| 4 | Canonical tool names on spans, used by metrics and the safety scan | M | H4, M8 | done (`81c8ef7`) |
+| 5 | Confidence intervals, a paired success test, `inconclusive` gates, `min_n` | M | M1 | done (`7eff383`) |
+| 6 | Enforce `max_steps_per_task` from live events; parallel runner (`max_parallelism`) | M | H2, M5 | done (`8930723`) |
+| 7 | `agent-ab doctor`; agent version and image digest in traces; `kind` + Docker CI job | M | M3, M6, L6 | done (`70c8ace`, `7010fc0`, `d244d23`); platform digest fix staged |
+| 8 | Evaluator subprocess timeouts, concurrency, judge-result cache | M | M4 | written, tests pass; Codex review and commit pending |
+| 9 | Secret hygiene: drop `mounts/` from kept logs, env key warnings | S | M7 | next |
+| 10 | Harness `parameters:` mapping; per-run pi `models.json` | M | M2 |  |
+| 11 | Module 11 enforcement: refuse unsandboxed real agents, live command and path policy | L | H2 |  |
+| 12 | OTLP ingest, then `local_http` adapter | L | Section 3 |  |
 
-S, M and L are relative effort judgments, not estimates in days.
+S, M and L are relative effort judgments, not estimates in days. Status as of 2026-12-31, on
+branch `review-fixes` (PR #17); `docs/HANDOFF.md` has the details for resuming.

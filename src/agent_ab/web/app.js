@@ -632,7 +632,8 @@ function spanDetail(s, t0, trace) {
       h("dt", {}, "Judge"), h("dd", { class: "mono" }, d.judge || "none"),
       h("dt", {}, "Score"), h("dd", {}, d.score === null || d.score === undefined ? "—" : fmt.num(d.score, 3)),
       h("dt", {}, "Threshold"), h("dd", {}, d.threshold === null || d.threshold === undefined ? "—" : String(d.threshold)),
-      h("dt", {}, "Outcome"), h("dd", {}, outcome))));
+      h("dt", {}, "Outcome"), h("dd", {}, outcome),
+      d.cached ? [h("dt", {}, "Source"), h("dd", {}, "judge cache (same inputs scored before)")] : null)));
     if (d.skipped) out.push(section("Not applicable", jsonBlock(d.skipped)));
     if (d.error) out.push(section("Error", jsonBlock(d.error)));
     if (d.reason) out.push(section("Reason", jsonBlock(d.reason)));

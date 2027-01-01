@@ -148,6 +148,7 @@ class EvaluatorDetail(StrictBaseModel):
     judge: str | None = Field(default=None, description="provider/model; never the API key")
     skipped: str | None = Field(default=None, description="why the metric did not apply")
     error: str | None = None
+    cached: bool = Field(default=False, description="score reused from the judge cache")
 
 
 SpanDetail = Annotated[

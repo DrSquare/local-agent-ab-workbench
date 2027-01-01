@@ -251,8 +251,21 @@ Things to know:
   default); without that, one judge call took over 90 seconds.
 - deepeval is imported only when an experiment uses it, with its telemetry turned off. The
   first import is slow: 10 seconds to several minutes on a loaded machine.
-- A metric that fails (judge unreachable, bad output) is recorded as an error on that task run
-  and in the trace. It never fails the task or the run.
+- A metric that fails (judge unreachable, bad output, too slow) is recorded as an error on that
+  task run and in the trace. It never fails the task or the run.
+- Time limits:
+  - Custom code metrics run in worker processes and are stopped after `timeout_seconds`
+    (default 60).
+  - Each judge has its own `timeout_seconds` (default 120), counted from when the metric is
+    queued.
+- Judge metrics for one task run are scored at once, at most `max_concurrency` calls per judge
+  (default 4, shared by every run in the process). Five 40-second metrics then take about one
+  minute on a judge that can serve that many calls, not three and a half.
+- Judge scores are cached in `runs/judge_cache.sqlite`. The key is the metric's settings, the
+  judge's provider, model and settings, and everything the judge is shown. API keys and time
+  limits aren't part of the key. The same inputs get the stored score, marked `cached` in the
+  trace, without a judge call; turn this off with `metrics.judge_cache: false`. Reasons are
+  scrubbed of secrets before they are stored.
 - deepeval's `pattern_match` must match the whole final message.
 
 ## What Module 1 includes
